@@ -1876,7 +1876,14 @@ fail:
 
 void G800FPipeEngine::deinit()
 {
+    // Hold m_engineLock for the whole teardown: destroying the pipes unmaps
+    // the V4L2 buffers that m_fliteShotExt[]/m_ispShotExt[] point into, so
+    // writers (applyRequestSettings et al.) must be excluded for the entire
+    // duration — not just after teardown.  m_initialized=false up front so
+    // applyRequestSettings() bails out even before the lock is released.
+    Mutex::Autolock l(m_engineLock);
     ALOGI("%s: called (previewRunning=%d, initialized=%d)", __FUNCTION__, (int)m_previewRunning.load(), (int)m_initialized.load());
+    m_initialized = false;
     // CRITICAL (sensor protection): ALWAYS turn off flash, regardless of
     // m_reprocessing. If the flash sequence is active but reprocessing
     // has not started yet (e.g. error during beginFlashSequence),
@@ -1908,9 +1915,16 @@ void G800FPipeEngine::deinit()
     if (m_sccPipe != NULL)   { m_sccPipe->destroy();   m_sccPipe.clear(); }
     ALOGI("%s: SCC pipe destroyed", __FUNCTION__);
 
+    // The shot_ext pointers point into the just-unmapped V4L2 buffers —
+    // clear them so any writer that still slips through sees NULL instead
+    // of a stale mapping (defense in depth; m_initialized=false already
+    // gates applyRequestSettings()).
+    memset(m_fliteShotExt, 0, sizeof(m_fliteShotExt));
+    memset(m_ispShotExt, 0, sizeof(m_ispShotExt));
+
     if (m_frameSelector) { delete m_frameSelector; m_frameSelector = NULL; }
 
-    Mutex::Autolock l(s_instanceLock);
+    Mutex::Autolock il(s_instanceLock);
     if (s_activeInstance == this) {
         s_activeInstance = NULL;
     }
@@ -2835,6 +2849,7 @@ int64_t G800FPipeEngine::getLatestExposureTime() const
 
 void G800FPipeEngine::setAeFlashMode(int mode)
 {
+    Mutex::Autolock l(m_engineLock);
     if (m_flitePipe) m_flitePipe->setAeFlashMode(mode);
 }
 
@@ -2872,6 +2887,9 @@ int G800FPipeEngine::getAeFlashMode() const
 // ============================================================================
 void G800FPipeEngine::writeFlashSeqMetadata(int state)
 {
+    // Writes into m_fliteShotExt[] — serialize against deinit() unmapping
+    // the underlying V4L2 buffers (see deinit()).
+    Mutex::Autolock l(m_engineLock);
     int      aeflashMode  = m_flashState;   // keep current by default
     int      aeMode       = -1;             // -1: do not touch
     int      awbMode      = -1;
@@ -3998,6 +4016,13 @@ status_t G800FPipeEngine::stopReprocessingPipeline()
 // ============================================================================
 int G800FPipeEngine::applyRequestSettings(const camera_metadata_t* settings)
 {
+    // m_engineLock: writes into m_fliteShotExt[]/m_ispShotExt[] (V4L2-mapped
+    // buffers) must not run while deinit() unmaps them — see deinit().
+    Mutex::Autolock l(m_engineLock);
+    if (!m_initialized) {
+        ALOGW("%s: called while not initialized — skipping", __FUNCTION__);
+        return NO_INIT;
+    }
     // Resolved values written to the shot buffers — either from this
     // request's settings or (HAL3 spec: NULL settings = reuse the most
     // recent request) from the m_lastReq* cache.  Re-applying on NULL
@@ -4389,6 +4414,7 @@ writeCtl:
 // ============================================================================
 void G800FPipeEngine::cancelAutoFocus()
 {
+    Mutex::Autolock l(m_engineLock);
     ALOGI("%s: cancelling AF (afMode=OFF, afTrigger=0)", __FUNCTION__);
 
     // Re-arm the session kick: the next applyRequestSettings re-writes the

@@ -28,7 +28,15 @@
 #include <openssl/err.h>
 #include <openssl/x509.h>
 
-#include <UniquePtr.h>
+#include <memory>
+#include <stdlib.h>
+
+struct MallocFree {
+    void operator()(void* p) const { free(p); }
+};
+template <typename T, typename D = std::default_delete<T>>
+using UniquePtr = std::unique_ptr<T, D>;
+typedef std::unique_ptr<uint8_t, MallocFree> Unique_Data;
 
 #define LOG_TAG "ExynosKeyMaster"
 #include <cutils/log.h>
@@ -114,7 +122,7 @@ static int exynos_km_generate_keypair(const keymaster0_device_t* dev,
         return -1;
     }
 
-    UniquePtr<uint8_t> keyDataPtr(reinterpret_cast<uint8_t*>(malloc(RSA_KEY_BUFFER_SIZE)));
+    Unique_Data keyDataPtr(reinterpret_cast<uint8_t*>(malloc(RSA_KEY_BUFFER_SIZE)));
     if (keyDataPtr.get() == NULL) {
         ALOGE("memory allocation is failed");
         return -1;
@@ -210,7 +218,7 @@ static int exynos_km_import_keypair(const keymaster0_device_t* dev,
     }
     memcpy(kbuf, &metadata, sizeof(metadata));
 
-    UniquePtr<uint8_t> outPtr(reinterpret_cast<uint8_t*>(malloc(RSA_KEY_BUFFER_SIZE)));
+    Unique_Data outPtr(reinterpret_cast<uint8_t*>(malloc(RSA_KEY_BUFFER_SIZE)));
     if (outPtr.get() == NULL) {
         ALOGE("memory allocation is failed");
         return -1;
@@ -241,13 +249,13 @@ static int exynos_km_get_keypair_public(const keymaster0_device_t* dev,
         return -1;
     }
 
-    UniquePtr<uint8_t> binModPtr(reinterpret_cast<uint8_t*>(malloc(RSA_KEY_MAX_SIZE)));
+    Unique_Data binModPtr(reinterpret_cast<uint8_t*>(malloc(RSA_KEY_MAX_SIZE)));
     if (binModPtr.get() == NULL) {
         ALOGE("memory allocation is failed");
         return -1;
     }
 
-    UniquePtr<uint8_t> binExpPtr(reinterpret_cast<uint8_t*>(malloc(sizeof(uint32_t))));
+    Unique_Data binExpPtr(reinterpret_cast<uint8_t*>(malloc(sizeof(uint32_t))));
     if (binExpPtr.get() == NULL) {
         ALOGE("memory allocation is failed");
         return -1;
@@ -310,7 +318,7 @@ static int exynos_km_get_keypair_public(const keymaster0_device_t* dev,
         return -1;
     }
 
-    UniquePtr<uint8_t> key(static_cast<uint8_t*>(malloc(len)));
+    Unique_Data key(static_cast<uint8_t*>(malloc(len)));
     if (key.get() == NULL) {
         ALOGE("Could not allocate memory for public key data");
         return -1;
@@ -352,7 +360,7 @@ static int exynos_km_sign_data(const keymaster0_device_t* dev,
         return -1;
     }
 
-    UniquePtr<uint8_t> signedDataPtr(reinterpret_cast<uint8_t*>(malloc(RSA_KEY_MAX_SIZE)));
+    Unique_Data signedDataPtr(reinterpret_cast<uint8_t*>(malloc(RSA_KEY_MAX_SIZE)));
     if (signedDataPtr.get() == NULL) {
         ALOGE("memory allocation is failed");
         return -1;

@@ -16,16 +16,25 @@ LOCAL_PATH := $(call my-dir)
 
 
 include $(CLEAR_VARS)
+LOCAL_MODULE := libMcClient
+LOCAL_MODULE_CLASS := SHARED_LIBRARIES
+LOCAL_MODULE_SUFFIX := .so
+LOCAL_SRC_FILES := ../../../../vendor/samsung/kminilte/proprietary/lib/libMcClient.so
+LOCAL_PROPRIETARY_MODULE := true
+include $(BUILD_PREBUILT)
 
-MOBICORE_PATH := hardware/samsung_slsi/exynos5/mobicore
+include $(CLEAR_VARS)
 
-LOCAL_MODULE := keystore.exynos5
+MOBICORE_PATH := hardware/samsung_slsi-cm/exynos3470/mobicore
+
+LOCAL_MODULE := keystore.exynos3470
 LOCAL_MODULE_RELATIVE_PATH := hw
 LOCAL_SRC_FILES := keymaster_mobicore.cpp tlcTeeKeymaster_if.c
 LOCAL_C_INCLUDES := \
 	$(MOBICORE_PATH)/daemon/ClientLib/public \
 	$(MOBICORE_PATH)/common/MobiCore/inc/
-LOCAL_C_FLAGS = -fvisibility=hidden -Wall -Werror
+LOCAL_C_FLAGS = -fvisibility=hidden -Wall -Werror -Wno-unused-parameter -Wno-gnu-designator
+LOCAL_CPPFLAGS = -Wno-unused-parameter -Wno-gnu-designator
 LOCAL_SHARED_LIBRARIES := libcrypto liblog libMcClient
 LOCAL_MODULE_TAGS := optional
 LOCAL_MODULE_CLASS := SHARED_LIBRARIES

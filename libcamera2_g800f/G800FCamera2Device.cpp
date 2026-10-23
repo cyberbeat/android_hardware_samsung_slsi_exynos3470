@@ -1493,13 +1493,43 @@ bool G800FCamera2Device::servePreviewRequest(QueuedRequest &qr, G800FFrame* prev
                 int dstW = sb->stream->width;
                 int dstH = sb->stream->height;
 
+                // Video encoder buffers are allocated by gralloc as
+                // 2-dmabuf SP_M (luma fd + chroma fd1).  Passing only
+                // fd with a packed NV21 dst overflows the luma-only
+                // dmabuf by ~50% and leaves fd1 unwritten (stale data
+                // showed up as periodic chroma garbage → green edge).
+                // Use a matching multi-plane dst format + both fds.
+                int dstFdUV = -1;
+                unsigned int dstV4L2Fmt = 0;
+                bool dstLayoutOk = false;
+                if (hnd->fd1 >= 0) {
+                    dstFdUV = hnd->fd1;
+                    dstV4L2Fmt =
+                        (hnd->format == HAL_PIXEL_FORMAT_EXYNOS_YCrCb_420_SP_M ||
+                         hnd->format == HAL_PIXEL_FORMAT_EXYNOS_YCrCb_420_SP_M_FULL)
+                        ? V4L2_PIX_FMT_NV21M    // VU interleaved
+                        : V4L2_PIX_FMT_NV12M;   // UV interleaved (SP_M)
+                    dstLayoutOk = true;
+                } else if (hnd->format == HAL_PIXEL_FORMAT_YCrCb_420_SP ||
+                           hnd->format == HAL_PIXEL_FORMAT_YCRCB_420_SP) {
+                    // Single-plane packed NV21 — chroma follows luma
+                    // inside the same dmabuf.
+                    dstV4L2Fmt = V4L2_PIX_FMT_NV21;
+                    dstLayoutOk = true;
+                }
+                // Planar single-fd dst (YCbCr_420_888/YV12: Y+Cb+Cr in
+                // one dmabuf): a packed NV21 write lands VU inside the
+                // Cb region and leaves Cr zero → green photos.  Same
+                // for RGBA preview buffers.  dstLayoutOk stays false →
+                // NEON copyPreviewToStream handles the format properly.
+
                 // Source: SCP NV21M 2-plane dmabuf fds
                 int srcFdY  = camBuf->dmaBufFd(0);
                 int srcFdVU = camBuf->dmaBufFd(1);
                 int srcW = m_pipeEngine->getPreviewWidth();
                 int srcH = m_pipeEngine->getPreviewHeight();
 
-                if (srcFdY >= 0 && dstFd >= 0 && srcW > 0 && srcH > 0) {
+                if (dstLayoutOk && srcFdY >= 0 && dstFd >= 0 && srcW > 0 && srcH > 0) {
                     bool needConfigure = false;
                     if (!scaler) {
                         scaler = new G800FFimcScaler();
@@ -1515,13 +1545,14 @@ bool G800FCamera2Device::servePreviewRequest(QueuedRequest &qr, G800FFrame* prev
                         }
                     } else if (scaler->isConfigured() &&
                                (scaler->getDstWidth() != dstW ||
-                                scaler->getDstHeight() != dstH)) {
+                                scaler->getDstHeight() != dstH ||
+                                scaler->getDstFmt() != dstV4L2Fmt)) {
                         needConfigure = true;
                     }
 
                     if (scaler && needConfigure) {
                         if (scaler->configure(srcW, srcH, V4L2_PIX_FMT_NV21M,
-                                              dstW, dstH, V4L2_PIX_FMT_NV21) != NO_ERROR) {
+                                              dstW, dstH, dstV4L2Fmt) != NO_ERROR) {
                             ALOGE("%s: FIMC node %d configure failed, fallback to NEON",
                                   __FUNCTION__, fimcNode);
                             scaler->close();
@@ -1533,7 +1564,8 @@ bool G800FCamera2Device::servePreviewRequest(QueuedRequest &qr, G800FFrame* prev
                     }
 
                     if (scaler && scaler->isConfigured()) {
-                        status_t ferr = scaler->processFrame(srcFdY, srcFdVU, dstFd);
+                        status_t ferr = scaler->processFrame(srcFdY, srcFdVU,
+                                                             dstFd, dstFdUV);
                         if (ferr == NO_ERROR) {
                             fimcUsed = true;
                             //ALOGD("%s: FIMC[%d] scaled %dx%d → %dx%d (zero-copy)",
@@ -2397,6 +2429,30 @@ int G800FCamera2Device::pumpPreviewWhileFlashMetering(int timeoutMs)
     return totalMs;
 }
 
+// Write the camera3_jpeg_blob transport header at the end of the output
+// stream buffer, as required by the camera3 HAL spec for HAL_PIXEL_FORMAT_BLOB
+// JPEG output.  The framework reads jpeg_size from this trailer
+// (Image_getBlobSize in android_media_Utils.cpp); without it consumers get the
+// whole gralloc buffer (e.g. 8 MiB) and strict parsers (CameraX) fail to save.
+static void writeJpegBlobTrailer(buffer_handle_t outBuf, void *vaddr,
+                                 int jpegSize)
+{
+    if (outBuf == NULL || vaddr == NULL || jpegSize <= 0)
+        return;
+    private_handle_t *hnd = private_handle_t::dynamicCast(outBuf);
+    size_t capacity = (hnd != NULL && hnd->size > 0) ? (size_t)hnd->size : 0;
+    if (capacity < (size_t)jpegSize + sizeof(camera3_jpeg_blob)) {
+        ALOGW("%s: no room for jpeg_blob trailer (cap=%zu jpeg=%d)",
+              __FUNCTION__, capacity, jpegSize);
+        return;
+    }
+    camera3_jpeg_blob *blob = reinterpret_cast<camera3_jpeg_blob *>(
+            reinterpret_cast<uint8_t*>(vaddr) + capacity
+            - sizeof(camera3_jpeg_blob));
+    blob->jpeg_blob_id = CAMERA3_JPEG_BLOB_ID;
+    blob->jpeg_size = (uint32_t)jpegSize;
+}
+
 int G800FCamera2Device::copyCaptureToJpeg(G800FExynosCameraBuffer *camBuf,
                                            buffer_handle_t outBuf,
                                            int srcW, int srcH,
@@ -2641,6 +2697,7 @@ int G800FCamera2Device::copyCaptureToJpeg(G800FExynosCameraBuffer *camBuf,
     free(jpegBuf);
 
     free(rgb);
+    writeJpegBlobTrailer(outBuf, vaddr, (int)jpegSize);
     grmod->unlock(grmod, outBuf);
 
     ALOGI("%s: JPEG src=%dx%d dst=%dx%d rot=%d → %lux%lu q=%d → %lu bytes",
@@ -2682,8 +2739,14 @@ G800FExynosCameraBuffer* G800FCamera2Device::scaleForJpeg(
 
     if (m_stillScaler == NULL) {
         m_stillScaler = new G800FFimcScaler();
-        if (m_stillScaler->open(3) != NO_ERROR) {
-            ALOGE("%s: FIMC node 3 open failed", __FUNCTION__);
+        /* FIMC instance 3 (fimc.3.m2m) is the reduced variant —
+         * scaler_en_w=1920 input limit corrupts 3264-wide still
+         * reprocessing (verified: dstW>~1700 corrupt on node 3,
+         * clean on nodes 0-2).  Use node 1 (full variant,
+         * scaler_en_w=4224); video scaling shares this node but is
+         * idle during normal photo capture. */
+        if (m_stillScaler->open(1) != NO_ERROR) {
+            ALOGE("%s: FIMC node 1 open failed", __FUNCTION__);
             delete m_stillScaler;
             m_stillScaler = NULL;
             m_stillFimcFailed = true;
@@ -3143,6 +3206,8 @@ int G800FCamera2Device::copyCaptureToHwJpeg(G800FExynosCameraBuffer *camBuf,
         // No rotation — just copy JPEG as-is.
         memcpy(dstJpeg, srcJpeg, jpegSize);
     }
+
+    writeJpegBlobTrailer(outBuf, blobVaddr, jpegSize);
 
     // Cleanup.
     enc.destroy();

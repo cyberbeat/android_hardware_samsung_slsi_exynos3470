@@ -53,6 +53,7 @@
 #include <sys/mman.h>
 #include <pthread.h>
 #include <stdint.h>
+#include <unistd.h>
 
 #undef  EXYNOS_LOG_TAG
 #define EXYNOS_LOG_TAG    "Exynos_OSAL_Android"
@@ -69,24 +70,124 @@ using namespace android;
  * 2-plane NV12M with separate dmabuf fds for Y and UV planes.
  *
  * Solution: When LockANBHandle detects fd1<0 (single-plane NV21 from
- * HAL3), allocate a separate ION buffer for the chroma plane, copy
- * the chroma data from the NV21 buffer with VU→UV byte reordering
- * (NV21 YCrCb → NV12 YCbCr), and return the chroma fd as plane 1.
+ * HAL3), keep one ION chroma buffer per ANB luma fd, refill it with
+ * the VU→UV reordered chroma (NV21 YCrCb → NV12 YCbCr), and return
+ * its fd as plane 1.
  *
- * Lifetime: The chroma buffer is registered in a side-table keyed by
- * fd. It survives Lock→Unlock→Enqueue→MFC→Dequeue. It is freed by
- * Exynos_OSAL_Hal3Chroma_Release(fd) called from the OMX component
- * layer after V4L2 DQBUF, when the MFC has released the buffer.
+ * Lifetime: entries are keyed by the ANB's luma fd and reused every
+ * time that ANB comes back through LockANBHandle (the ANB only
+ * returns after the MFC dequeued it, so its chroma buffer is idle
+ * then). Allocating a fresh dmabuf per frame made the MFC driver's
+ * dmabuf import/attach path churn through new fds continuously and
+ * caused intermittent VIDIOC_QBUF(ENOMEM) failures mid-recording.
+ * Exynos_OSAL_Hal3Chroma_Release(fd) marks the entry as no longer
+ * in flight so it can be evicted by the LRU policy when the ANB set
+ * changes (e.g. across recordings); freeing is always safe because
+ * the dmabuf survives on the MFC's own dma_buf reference anyway.
  */
 #define HAL3_CHROMA_REGISTRY_SIZE 32
 struct Hal3ChromaEntry {
+    int     anb_fd;       /* ANB luma fd this chroma buffer serves (-1 = free) */
     int     chroma_fd;    /* dmabuf fd for chroma plane */
     void   *chroma_addr;  /* mmap'd address of chroma plane */
     size_t  chroma_size;  /* allocated size in bytes */
+    int     in_use;       /* currently queued to MFC / not yet dequeued */
+    unsigned long last_used; /* monotonic tick for LRU eviction */
 };
 static struct Hal3ChromaEntry g_hal3_chroma_registry[HAL3_CHROMA_REGISTRY_SIZE];
 static pthread_mutex_t g_hal3_chroma_mutex = PTHREAD_MUTEX_INITIALIZER;
 static ion_client g_hal3_ion_client = -1;
+static unsigned long g_hal3_chroma_tick = 0;
+
+/*
+ * Registry for direct dmabuf mmaps done by LockANBHandle on the HAL3
+ * single-plane path (bypasses GraphicBufferMapper). Unlocked via
+ * Exynos_OSAL_UnlockANBHandle.
+ */
+#define HAL3_DMABUF_REGISTRY_SIZE 32
+struct Hal3DmabufEntry {
+    buffer_handle_t hnd;
+    void           *addr[MAX_BUFFER_PLANE];
+    size_t          size[MAX_BUFFER_PLANE];
+};
+static struct Hal3DmabufEntry g_hal3_dmabuf_registry[HAL3_DMABUF_REGISTRY_SIZE];
+static pthread_mutex_t g_hal3_dmabuf_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static void Exynos_OSAL_Hal3Dmabuf_Track(buffer_handle_t hnd, int idx,
+                                       void *addr, size_t size)
+{
+    pthread_mutex_lock(&g_hal3_dmabuf_mutex);
+    int free_slot = -1;
+    for (int i = 0; i < HAL3_DMABUF_REGISTRY_SIZE; i++) {
+        if (g_hal3_dmabuf_registry[i].hnd == hnd) {
+            g_hal3_dmabuf_registry[i].addr[idx] = addr;
+            g_hal3_dmabuf_registry[i].size[idx] = size;
+            pthread_mutex_unlock(&g_hal3_dmabuf_mutex);
+            return;
+        }
+        if (free_slot < 0 && g_hal3_dmabuf_registry[i].hnd == NULL)
+            free_slot = i;
+    }
+    if (free_slot >= 0) {
+        g_hal3_dmabuf_registry[free_slot].hnd      = hnd;
+        g_hal3_dmabuf_registry[free_slot].addr[idx] = addr;
+        g_hal3_dmabuf_registry[free_slot].size[idx] = size;
+    }
+    pthread_mutex_unlock(&g_hal3_dmabuf_mutex);
+}
+
+/* returns OMX_TRUE when handle was dmabuf-mmap'd by us */
+static OMX_BOOL Exynos_OSAL_Hal3Dmabuf_Release(buffer_handle_t hnd)
+{
+    OMX_BOOL found = OMX_FALSE;
+    pthread_mutex_lock(&g_hal3_dmabuf_mutex);
+    for (int i = 0; i < HAL3_DMABUF_REGISTRY_SIZE; i++) {
+        if (g_hal3_dmabuf_registry[i].hnd == hnd) {
+            for (int p = 0; p < MAX_BUFFER_PLANE; p++) {
+                if (g_hal3_dmabuf_registry[i].addr[p] != NULL) {
+                    munmap(g_hal3_dmabuf_registry[i].addr[p],
+                           g_hal3_dmabuf_registry[i].size[p]);
+                    g_hal3_dmabuf_registry[i].addr[p] = NULL;
+                    g_hal3_dmabuf_registry[i].size[p] = 0;
+                }
+            }
+            g_hal3_dmabuf_registry[i].hnd = NULL;
+            found = OMX_TRUE;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_hal3_dmabuf_mutex);
+    return found;
+}
+
+/* Per-plane dmabuf size, mirroring gralloc_alloc() computations.
+ * lseek(SEEK_END) is not supported by the legacy ION on 3.4.113. */
+static size_t Exynos_OSAL_Hal3PlaneSize(private_handle_t *priv_hnd, int idx)
+{
+    if (idx == 0)
+        return (size_t)priv_hnd->size;
+
+    switch (priv_hnd->format) {
+    case HAL_PIXEL_FORMAT_EXYNOS_YCbCr_420_SP_M_TILED:
+        /* chroma_vstride = ALIGN(h/2, 32), chroma_size = cvstride * stride */
+        return (size_t)priv_hnd->stride *
+               (size_t)((priv_hnd->height / 2 + 31) & ~31);
+    case HAL_PIXEL_FORMAT_EXYNOS_YV12_M:
+    case HAL_PIXEL_FORMAT_EXYNOS_YCbCr_420_P_M:
+        /* chroma = (luma_vstride/2) * ALIGN(stride/2, 16) */
+        return (size_t)((priv_hnd->vstride / 2)) *
+               (size_t)((priv_hnd->stride / 2 + 15) & ~15);
+    case HAL_PIXEL_FORMAT_EXYNOS_YCrCb_420_SP_M:
+    case HAL_PIXEL_FORMAT_EXYNOS_YCrCb_420_SP_M_FULL:
+    case HAL_PIXEL_FORMAT_EXYNOS_YCbCr_420_SP_M:
+        /* chroma = stride * ALIGN(luma_vstride/2, 8) */
+        return (size_t)priv_hnd->stride *
+               (size_t)((priv_hnd->vstride / 2 + 7) & ~7);
+    default:
+        /* NV21/NV12 contiguous or unknown: chroma half of luma */
+        return (size_t)priv_hnd->stride * (size_t)priv_hnd->vstride / 2;
+    }
+}
 
 #ifdef __cplusplus
 extern "C" {
@@ -117,8 +218,26 @@ OMX_ERRORTYPE Exynos_OSAL_LockANBHandle(
     void *vaddr[MAX_BUFFER_PLANE];
 
     Exynos_OSAL_Log(EXYNOS_LOG_TRACE, "%s: handle: 0x%x", __func__, handle);
+    if ((OMX_U32)bufferHandle < 0x1000u || (OMX_U32)bufferHandle >= 0xf0000000u) {
+        Exynos_OSAL_Log(EXYNOS_LOG_ERROR,
+            "%s: implausible handle pointer %p", __func__, bufferHandle);
+        ret = OMX_ErrorBadParameter;
+        goto EXIT;
+    }
 
-    int usage = 0;
+    /* reject buffers that are not a plausible native_handle (garbage was
+     * seen on the decoder output path before the metadata priority fix) */
+    if (bufferHandle &&
+        (bufferHandle->numFds < 0 || bufferHandle->numFds > 4 ||
+         bufferHandle->numInts < 0 || bufferHandle->numInts > 64)) {
+        Exynos_OSAL_Log(EXYNOS_LOG_ERROR,
+            "%s: implausible native_handle %p (numFds=%d numInts=%d)",
+            __func__, bufferHandle, bufferHandle->numFds, bufferHandle->numInts);
+        ret = OMX_ErrorBadParameter;
+        goto EXIT;
+    }
+
+    int usage;
 
     switch ((OMX_U32)format) {
     case OMX_COLOR_FormatYUV420Planar:
@@ -131,10 +250,60 @@ OMX_ERRORTYPE Exynos_OSAL_LockANBHandle(
         break;
     }
 
-    if (mapper.lock(bufferHandle, usage, bounds, vaddr) != 0) {
-        Exynos_OSAL_Log(EXYNOS_LOG_ERROR, "%s: mapper.lock() fail", __func__);
-        ret = OMX_ErrorUndefined;
-        goto EXIT;
+    {
+        int pfds[MAX_BUFFER_PLANE] = { priv_hnd->fd, priv_hnd->fd1,
+                                       priv_hnd->fd2 };
+        int i;
+
+        for (i = 0; i < MAX_BUFFER_PLANE; i++)
+            vaddr[i] = NULL;
+
+        if (priv_hnd->fd >= 0) {
+            /*
+             * dmabuf path: bypass GraphicBufferMapper entirely for every
+             * plane fd. The passthrough mapper loads the proprietary
+             * gralloc into this process and its lock() crashes on these
+             * handles (SEGV in libui lockAsync). The planes are ION
+             * dmabufs, so mmap each fd directly. Per-plane sizes mirror
+             * the gralloc_alloc() computations (legacy ION has no
+             * lseek). Mappings are tracked in
+             * g_hal3_dmabuf_registry and released by
+             * Exynos_OSAL_UnlockANBHandle.
+             */
+            for (i = 0; i < MAX_BUFFER_PLANE; i++) {
+                size_t sz;
+                if (pfds[i] < 0)
+                    continue;
+                sz = Exynos_OSAL_Hal3PlaneSize(priv_hnd, i);
+                if (sz == 0) {
+                    Exynos_OSAL_Log(EXYNOS_LOG_ERROR,
+                        "%s: zero plane size fd=%d idx=%d",
+                        __func__, pfds[i], i);
+                    ret = OMX_ErrorUndefined;
+                    goto EXIT;
+                }
+                vaddr[i] = mmap(NULL, sz, PROT_READ | PROT_WRITE,
+                                MAP_SHARED, pfds[i], 0);
+                if (vaddr[i] == MAP_FAILED) {
+                    Exynos_OSAL_Log(EXYNOS_LOG_ERROR,
+                        "%s: dmabuf mmap failed fd=%d idx=%d size=%zu errno=%d",
+                        __func__, pfds[i], i, sz, errno);
+                    Exynos_OSAL_Hal3Dmabuf_Release(bufferHandle);
+                    ret = OMX_ErrorUndefined;
+                    goto EXIT;
+                }
+                Exynos_OSAL_Hal3Dmabuf_Track(bufferHandle, i,
+                                           vaddr[i], sz);
+            }
+            Exynos_OSAL_Log(EXYNOS_LOG_TRACE,
+                "%s: dmabuf mmap ok fds=%d/%d/%d va=%p/%p/%p",
+                __func__, pfds[0], pfds[1], pfds[2],
+                vaddr[0], vaddr[1], vaddr[2]);
+        } else if (mapper.lock(bufferHandle, usage, bounds, vaddr) != 0) {
+            Exynos_OSAL_Log(EXYNOS_LOG_ERROR, "%s: mapper.lock() fail", __func__);
+            ret = OMX_ErrorUndefined;
+            goto EXIT;
+        }
     }
 
     vplanes[0].fd = priv_hnd->fd;
@@ -143,7 +312,8 @@ OMX_ERRORTYPE Exynos_OSAL_LockANBHandle(
     vplanes[0].allocSize = 0;
     vplanes[0].dataSize = 0;
 
-    if (priv_hnd->fd1 < 0) {
+    if (priv_hnd->fd1 < 0 &&
+        priv_hnd->format == HAL_PIXEL_FORMAT_YCRCB_420_SP) {
         /*
          * HAL3 single-plane NV21 path.
          *
@@ -153,11 +323,22 @@ OMX_ERRORTYPE Exynos_OSAL_LockANBHandle(
          * the interleaved chroma data from the NV21 buffer, and reorder
          * VU→UV (NV21 YCrCb → NV12 YCbCr) for MFC compatibility.
          *
-         * The chroma buffer is registered in g_hal3_chroma_registry.
-         * It is freed by Exynos_OSAL_Hal3Chroma_Release(fd) after the
-         * MFC has dequeued the input buffer (V4L2 DQBUF).
+         * The chroma buffer is registered in g_hal3_chroma_registry
+         * keyed by the ANB luma fd and reused across frames.
+         * Exynos_OSAL_Hal3Chroma_Release(fd) marks it as no longer in
+         * flight after the MFC has dequeued the input buffer
+         * (V4L2 DQBUF); actual freeing happens via LRU eviction.
          */
-        size_t y_size = (size_t)priv_hnd->stride * (size_t)priv_hnd->vstride;
+        /*
+         * The chroma region in a packed NV21 buffer starts at
+         * stride * frame-height, NOT stride * vstride: the HAL3/FIMC
+         * pipeline writes the packed chroma right after the visible
+         * luma rows (stride * height).  Some Q allocator paths hand
+         * us handles with vstride = ALIGN(h,16) (e.g. 1088 for 1080p);
+         * using vstride here reads the chroma 8 rows late and leaves
+         * a zero tail — green chroma edge in the encoded video.
+         */
+        size_t y_size = (size_t)priv_hnd->stride * (size_t)height;
         size_t chroma_copy_size = y_size / 2;
         /*
          * The MFC encoder calculates nAllocLen[1] = ALIGN(ALIGN_TO_16B(w) *
@@ -171,7 +352,7 @@ OMX_ERRORTYPE Exynos_OSAL_LockANBHandle(
          * chroma_copy_size = 1920*1080/2 = 1036800. The 7680-byte gap causes
          * EFAULT. Allocate the aligned size to match MFC expectations.
          */
-        size_t aligned_h = ((size_t)priv_hnd->vstride + 15) & ~15;
+        size_t aligned_h = ((size_t)height + 15) & ~15;
         size_t chroma_size = (size_t)priv_hnd->stride * aligned_h / 2;
         chroma_size = (chroma_size + 255) & ~255;  /* ALIGN to 256 */
 
@@ -180,18 +361,38 @@ OMX_ERRORTYPE Exynos_OSAL_LockANBHandle(
         if (g_hal3_ion_client < 0) {
             g_hal3_ion_client = ion_client_create();
             /* Initialize registry fds to -1 (static init gives 0 = stdin) */
-            for (int i = 0; i < HAL3_CHROMA_REGISTRY_SIZE; i++)
+            for (int i = 0; i < HAL3_CHROMA_REGISTRY_SIZE; i++) {
+                g_hal3_chroma_registry[i].anb_fd    = -1;
                 g_hal3_chroma_registry[i].chroma_fd = -1;
-        }
-
-        /* Find a free registry slot */
-        struct Hal3ChromaEntry *entry = NULL;
-        for (int i = 0; i < HAL3_CHROMA_REGISTRY_SIZE; i++) {
-            if (g_hal3_chroma_registry[i].chroma_fd < 0) {
-                entry = &g_hal3_chroma_registry[i];
-                break;
             }
         }
+
+        /*
+         * Reuse the chroma buffer bound to this ANB luma fd. The same
+         * ANB only comes back after the MFC dequeued it, so its chroma
+         * buffer is idle and can simply be refilled. Without a match,
+         * take a free slot or evict the least-recently-used entry that
+         * is not in flight (dmabuf survives on the MFC's dma_buf ref).
+         */
+        struct Hal3ChromaEntry *entry = NULL, *free_slot = NULL,
+                               *lru = NULL, *lru_any = NULL;
+        for (int i = 0; i < HAL3_CHROMA_REGISTRY_SIZE; i++) {
+            struct Hal3ChromaEntry *e = &g_hal3_chroma_registry[i];
+            if (e->chroma_fd >= 0 && e->anb_fd == priv_hnd->fd) {
+                entry = e;
+                break;
+            }
+            if (e->chroma_fd < 0) {
+                if (!free_slot) free_slot = e;
+                continue;
+            }
+            if (!lru_any || e->last_used < lru_any->last_used)
+                lru_any = e;
+            if (!e->in_use && (!lru || e->last_used < lru->last_used))
+                lru = e;
+        }
+        if (entry == NULL)
+            entry = free_slot ? free_slot : (lru ? lru : lru_any);
         if (entry == NULL) {
             Exynos_OSAL_Log(EXYNOS_LOG_ERROR,
                 "HAL3 chroma registry full (%d entries)", HAL3_CHROMA_REGISTRY_SIZE);
@@ -200,39 +401,51 @@ OMX_ERRORTYPE Exynos_OSAL_LockANBHandle(
             goto EXIT;
         }
 
-        /* Allocate chroma ION buffer */
-        entry->chroma_fd = ion_alloc(g_hal3_ion_client, chroma_size, 0,
-                                     ION_HEAP_SYSTEM_MASK, 0);
-        if (entry->chroma_fd < 0) {
-            Exynos_OSAL_Log(EXYNOS_LOG_ERROR,
-                "HAL3 chroma ion_alloc failed: %d", entry->chroma_fd);
-            entry->chroma_fd = -1;
-            entry->chroma_addr = NULL;
-            entry->chroma_size = 0;
-            pthread_mutex_unlock(&g_hal3_chroma_mutex);
-            ret = OMX_ErrorUndefined;
-            goto EXIT;
+        /* (Re)allocate the chroma ION buffer if missing or too small */
+        if (entry->chroma_fd < 0 || entry->chroma_size < chroma_size) {
+            if (entry->chroma_fd >= 0) {
+                if (entry->chroma_addr && entry->chroma_addr != MAP_FAILED)
+                    munmap(entry->chroma_addr, entry->chroma_size);
+                ion_free(entry->chroma_fd);
+                entry->chroma_fd = -1;
+            }
+            entry->chroma_fd = ion_alloc(g_hal3_ion_client, chroma_size, 0,
+                                         ION_HEAP_SYSTEM_MASK, 0);
+            if (entry->chroma_fd < 0) {
+                Exynos_OSAL_Log(EXYNOS_LOG_ERROR,
+                    "HAL3 chroma ion_alloc failed: %d", entry->chroma_fd);
+                entry->chroma_addr = NULL;
+                entry->chroma_size = 0;
+                entry->anb_fd = -1;
+                pthread_mutex_unlock(&g_hal3_chroma_mutex);
+                ret = OMX_ErrorUndefined;
+                goto EXIT;
+            }
+            entry->chroma_addr = mmap(NULL, chroma_size,
+                                       PROT_READ | PROT_WRITE, MAP_SHARED,
+                                       entry->chroma_fd, 0);
+            if (entry->chroma_addr == MAP_FAILED) {
+                Exynos_OSAL_Log(EXYNOS_LOG_ERROR,
+                    "HAL3 chroma mmap failed (size=%zu)", chroma_size);
+                ion_free(entry->chroma_fd);
+                entry->chroma_fd = -1;
+                entry->chroma_addr = NULL;
+                entry->chroma_size = 0;
+                entry->anb_fd = -1;
+                pthread_mutex_unlock(&g_hal3_chroma_mutex);
+                ret = OMX_ErrorUndefined;
+                goto EXIT;
+            }
+            entry->chroma_size = chroma_size;
         }
-        entry->chroma_addr = mmap(NULL, chroma_size,
-                                   PROT_READ | PROT_WRITE, MAP_SHARED,
-                                   entry->chroma_fd, 0);
-        if (entry->chroma_addr == MAP_FAILED) {
-            Exynos_OSAL_Log(EXYNOS_LOG_ERROR,
-                "HAL3 chroma mmap failed (size=%zu)", chroma_size);
-            ion_free(entry->chroma_fd);
-            entry->chroma_fd = -1;
-            entry->chroma_addr = NULL;
-            entry->chroma_size = 0;
-            pthread_mutex_unlock(&g_hal3_chroma_mutex);
-            ret = OMX_ErrorUndefined;
-            goto EXIT;
-        }
-        entry->chroma_size = chroma_size;
+        entry->anb_fd = priv_hnd->fd;
+        entry->in_use = 1;
+        entry->last_used = ++g_hal3_chroma_tick;
 
         /*
          * Copy chroma: NV21 (VU interleaved) → NV12 (UV interleaved).
-         * Source chroma starts at offset stride*vstride in the NV21
-         * buffer (see grallocGetPlanePtrs in G800FCamera2Device.cpp).
+         * Source chroma starts at offset stride*height in the packed
+         * NV21 buffer (y_size above, see comment there).
          * Swap every byte pair: V,U → U,V.
          */
         {
@@ -267,13 +480,34 @@ OMX_ERRORTYPE Exynos_OSAL_LockANBHandle(
         vplanes[2].allocSize = 0;
         vplanes[2].dataSize = 0;
 
-        Exynos_OSAL_Log(EXYNOS_LOG_INFO,
+        Exynos_OSAL_Log(EXYNOS_LOG_TRACE,
             "HAL3 NV21→NV12M: chroma fd=%d size=%zu "
             "(Y fd=%d stride=%d vstride=%d)",
             entry->chroma_fd, chroma_size,
             priv_hnd->fd, priv_hnd->stride, priv_hnd->vstride);
 
         pthread_mutex_unlock(&g_hal3_chroma_mutex);
+    } else if (priv_hnd->fd1 < 0) {
+        /*
+         * Single-fd non-NV21 handle (e.g. contiguous multi-plane YUV
+         * allocation flattened by Binder). The chroma workaround above
+         * is encoder-input specific and must not run here. Pass the
+         * same dmabuf for plane 1; if the MFC requires a physically
+         * separate UV dmabuf this will need a dedicated side buffer.
+         */
+        Exynos_OSAL_Log(EXYNOS_LOG_ERROR,
+            "%s: single-fd non-NV21 handle format=0x%x - sharing fd for UV",
+            __func__, priv_hnd->format);
+        vplanes[1].fd = priv_hnd->fd;
+        vplanes[1].offset = priv_hnd->stride * priv_hnd->vstride;
+        vplanes[1].addr = vaddr[0];
+        vplanes[1].allocSize = 0;
+        vplanes[1].dataSize = 0;
+        vplanes[2].fd = -1;
+        vplanes[2].offset = 0;
+        vplanes[2].addr = NULL;
+        vplanes[2].allocSize = 0;
+        vplanes[2].dataSize = 0;
     } else {
         vplanes[1].fd = priv_hnd->fd1;
         vplanes[1].offset = 0;
@@ -307,6 +541,11 @@ OMX_ERRORTYPE Exynos_OSAL_UnlockANBHandle(OMX_IN OMX_U32 handle)
 
     Exynos_OSAL_Log(EXYNOS_LOG_TRACE, "%s: handle: 0x%x", __func__, handle);
 
+    if (Exynos_OSAL_Hal3Dmabuf_Release(bufferHandle) == OMX_TRUE) {
+        Exynos_OSAL_Log(EXYNOS_LOG_TRACE, "%s: dmabuf munmapped: 0x%x", __func__, handle);
+        goto EXIT;
+    }
+
     if (mapper.unlock(bufferHandle) != 0) {
         Exynos_OSAL_Log(EXYNOS_LOG_ERROR, "%s: mapper.unlock() fail", __func__);
         ret = OMX_ErrorUndefined;
@@ -322,13 +561,14 @@ EXIT:
 }
 
 /*
- * Release a HAL3 chroma buffer by fd.
+ * Mark a HAL3 chroma buffer as no longer in flight.
  *
  * Called from the OMX component layer after V4L2 DQBUF, when the MFC
- * has finished processing the input buffer. If the fd was registered
- * by LockANBHandle as a HAL3 chroma buffer, it is munmap'd and ion_free'd.
- * If the fd is not in the registry (e.g. a real gralloc multi-plane fd),
- * this is a no-op.
+ * has finished processing the input buffer. The entry itself is kept
+ * for reuse the next time the same ANB fd is locked (per-ANB chroma
+ * buffer, see LockANBHandle). Buffers are only really freed by the
+ * LRU eviction inside LockANBHandle. If the fd is not in the registry
+ * (e.g. a real gralloc multi-plane fd), this is a no-op.
  */
 void Exynos_OSAL_Hal3Chroma_Release(int fd)
 {
@@ -339,17 +579,7 @@ void Exynos_OSAL_Hal3Chroma_Release(int fd)
 
     for (int i = 0; i < HAL3_CHROMA_REGISTRY_SIZE; i++) {
         if (g_hal3_chroma_registry[i].chroma_fd == fd) {
-            Exynos_OSAL_Log(EXYNOS_LOG_INFO,
-                "HAL3 chroma release fd=%d size=%zu",
-                fd, g_hal3_chroma_registry[i].chroma_size);
-            if (g_hal3_chroma_registry[i].chroma_addr &&
-                g_hal3_chroma_registry[i].chroma_addr != MAP_FAILED)
-                munmap(g_hal3_chroma_registry[i].chroma_addr,
-                       g_hal3_chroma_registry[i].chroma_size);
-            ion_free(fd);
-            g_hal3_chroma_registry[i].chroma_fd = -1;
-            g_hal3_chroma_registry[i].chroma_addr = NULL;
-            g_hal3_chroma_registry[i].chroma_size = 0;
+            g_hal3_chroma_registry[i].in_use = 0;
             break;
         }
     }

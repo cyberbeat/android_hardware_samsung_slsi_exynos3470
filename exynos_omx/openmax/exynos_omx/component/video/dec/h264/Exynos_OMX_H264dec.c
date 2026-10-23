@@ -874,6 +874,7 @@ OMX_ERRORTYPE H264CodecSrcSetup(OMX_COMPONENTTYPE *pOMXComponent, EXYNOS_OMX_DAT
     /* input buffer info */
     Exynos_OSAL_Memset(&bufferConf, 0, sizeof(bufferConf));
     bufferConf.eCompressionFormat = VIDEO_CODING_AVC;
+    bufferConf.nPlaneCnt = VIDEO_CODING_AVC; /* legacy eCompressionFormat */
     pInbufOps->Set_Shareable(hMFCHandle);
     if (pExynosInputPort->bufferProcessType == BUFFER_SHARE) {
         bufferConf.nSizeImage = pExynosInputPort->portDefinition.format.video.nFrameWidth
@@ -883,6 +884,7 @@ OMX_ERRORTYPE H264CodecSrcSetup(OMX_COMPONENTTYPE *pOMXComponent, EXYNOS_OMX_DAT
         bufferConf.nSizeImage = DEFAULT_MFC_INPUT_BUFFER_SIZE;
         inputBufferNumber = MFC_INPUT_BUFFER_NUM_MAX;
     }
+    bufferConf.nStride = bufferConf.nSizeImage; /* legacy nSizeImage */
 
     /* should be done before prepare input buffer */
     if (pInbufOps->Enable_Cacheable(hMFCHandle) != VIDEO_ERROR_NONE) {
@@ -931,6 +933,14 @@ OMX_ERRORTYPE H264CodecSrcSetup(OMX_COMPONENTTYPE *pOMXComponent, EXYNOS_OMX_DAT
     /* set output geometry */
     Exynos_OSAL_Memset(&bufferConf, 0, sizeof(bufferConf));
     pH264Dec->hMFCH264Handle.MFCOutputColorType = bufferConf.eColorFormat = VIDEO_COLORFORMAT_NV12_TILED;
+    /*
+     * legacy eColorFormat mirror: the codec-side ExynosVideoGeometry
+     * reads eColorFormat at the offset where this OMX-side layout has
+     * cropRect.nTop. NV12_TILED maps to V4L2_PIX_FMT_NV12MT in
+     * libExynosVideoApi, which is the only capture format the
+     * non-MFCV6 s5p-mfc driver accepts.
+     */
+    bufferConf.cropRect.nTop = VIDEO_COLORFORMAT_NV12_TILED;
     if (pOutbufOps->Set_Geometry(hMFCHandle, &bufferConf) != VIDEO_ERROR_NONE) {
         Exynos_OSAL_Log(EXYNOS_LOG_ERROR, "Failed to set geometry for output buffer");
         ret = OMX_ErrorInsufficientResources;
@@ -2246,9 +2256,17 @@ OSCL_EXPORT_REF OMX_ERRORTYPE Exynos_OMX_ComponentInit(OMX_HANDLETYPE hComponent
         Exynos_OSAL_Log(EXYNOS_LOG_ERROR, "OMX_ErrorBadParameter, Line:%d", __LINE__);
         goto EXIT;
     }
-    if (Exynos_OSAL_Strcmp(EXYNOS_OMX_COMPONENT_H264_DEC, componentName) == 0) {
+    /*
+     * libExynosOMX_Core (proprietary) maps the media_codecs.xml names
+     * "OMX.Exynos.avc.dec"/"OMX.Exynos.avc.dec.secure" to this library
+     * and passes the *requested* name to ComponentInit. Accept both the
+     * registered and the advertised alias, like the blob decoder does.
+     */
+    if ((Exynos_OSAL_Strcmp(EXYNOS_OMX_COMPONENT_H264_DEC, componentName) == 0) ||
+        (Exynos_OSAL_Strcmp("OMX.Exynos.avc.dec", componentName) == 0)) {
         bDRMPlayerMode = OMX_FALSE;
-    } else if (Exynos_OSAL_Strcmp(EXYNOS_OMX_COMPONENT_H264_DRM_DEC, componentName) == 0) {
+    } else if ((Exynos_OSAL_Strcmp(EXYNOS_OMX_COMPONENT_H264_DRM_DEC, componentName) == 0) ||
+               (Exynos_OSAL_Strcmp("OMX.Exynos.avc.dec.secure", componentName) == 0)) {
         bDRMPlayerMode = OMX_TRUE;
     } else {
         ret = OMX_ErrorBadParameter;

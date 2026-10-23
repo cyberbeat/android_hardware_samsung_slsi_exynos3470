@@ -417,10 +417,10 @@ OMX_BOOL Exynos_CSC_OutputData(OMX_COMPONENTTYPE *pOMXComponent, EXYNOS_OMX_DATA
         (exynosOutputPort->bStoreMetaData == OMX_TRUE)) {
         ExynosVideoPlane planes[MAX_BUFFER_PLANE];
         OMX_U32 stride = 0;
-        if (exynosOutputPort->bIsANBEnabled == OMX_TRUE) {
-            Exynos_OSAL_LockANBHandle(pOutputBuf, width, height, exynosOutputPort->portDefinition.format.video.eColorFormat, &stride, planes);
-        } else if (exynosOutputPort->bStoreMetaData == OMX_TRUE) {
+        if (exynosOutputPort->bStoreMetaData == OMX_TRUE) {
             Exynos_OSAL_LockMetaData(pOutputBuf, width, height, exynosOutputPort->portDefinition.format.video.eColorFormat, &stride, planes);
+        } else if (exynosOutputPort->bIsANBEnabled == OMX_TRUE) {
+            Exynos_OSAL_LockANBHandle(pOutputBuf, width, height, exynosOutputPort->portDefinition.format.video.eColorFormat, &stride, planes);
         }
         width = stride;
         outputUseBuffer->dataLen = sizeof(void *);
@@ -482,10 +482,10 @@ OMX_BOOL Exynos_CSC_OutputData(OMX_COMPONENTTYPE *pOMXComponent, EXYNOS_OMX_DATA
         ret = OMX_TRUE;
 
 #ifdef USE_ANB
-    if (exynosOutputPort->bIsANBEnabled == OMX_TRUE) {
-        Exynos_OSAL_UnlockANBHandle(pOutputBuf);
-    } else if (exynosOutputPort->bStoreMetaData == OMX_TRUE) {
+    if (exynosOutputPort->bStoreMetaData == OMX_TRUE) {
         Exynos_OSAL_UnlockMetaData(pOutputBuf);
+    } else if (exynosOutputPort->bIsANBEnabled == OMX_TRUE) {
+        Exynos_OSAL_UnlockANBHandle(pOutputBuf);
     }
 #endif
 

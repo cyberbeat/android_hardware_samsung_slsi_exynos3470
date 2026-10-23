@@ -100,7 +100,12 @@ static unsigned int __ColorFormatType_To_V4L2PixelFormat(ExynosVideoColorFormatT
 
     switch (colorFormatType) {
     case VIDEO_COLORFORMAT_NV12_TILED:
-        pixelformat = V4L2_PIX_FMT_NV12MT_16X16;
+        /*
+         * The s5p-mfc driver on universal3470 (non-MFCV6) requires the
+         * legacy Samsung tiled fourcc 'TM12' on the capture queue;
+         * NV12MT_16X16 ('VM12') is rejected in vidioc_try_fmt.
+         */
+        pixelformat = V4L2_PIX_FMT_NV12MT;
         break;
     case VIDEO_COLORFORMAT_NV21:
         pixelformat = V4L2_PIX_FMT_NV21M;
@@ -2184,6 +2189,34 @@ EXIT:
 /*
  * [Decoder OPS] Common
  */
+/* ABI-sync stubs: the OMX-side ExynosVideoDecOps declares these ops, but the
+ * MFC 5.1 driver/firmware has no support for them. They are never called by
+ * the OMX layer today; they exist so the ops struct is fully initialized. */
+static ExynosVideoErrorType MFC_Decoder_Set_ImmediateDisplay(void *pHandle)
+{
+    (void)pHandle;
+    return VIDEO_ERROR_NONE;
+}
+
+static ExynosVideoErrorType MFC_Decoder_Enable_DTSMode(void *pHandle)
+{
+    (void)pHandle;
+    return VIDEO_ERROR_NONE;
+}
+
+static ExynosVideoErrorType MFC_Decoder_Set_QosRatio(void *pHandle, int ratio)
+{
+    (void)pHandle;
+    (void)ratio;
+    return VIDEO_ERROR_NONE;
+}
+
+static ExynosVideoErrorType MFC_Decoder_Enable_DualDPBMode(void *pHandle)
+{
+    (void)pHandle;
+    return VIDEO_ERROR_NONE;
+}
+
 static ExynosVideoDecOps defDecOps = {
     .nSize                  = 0,
     .Init                   = MFC_Decoder_Init,
@@ -2198,6 +2231,11 @@ static ExynosVideoDecOps defDecOps = {
     .Get_FrameTag           = MFC_Decoder_Get_FrameTag,
     .Enable_SEIParsing      = MFC_Decoder_Enable_SEIParsing,
     .Get_FramePackingInfo   = MFC_Decoder_Get_FramePackingInfo,
+    .Set_ImmediateDisplay   = MFC_Decoder_Set_ImmediateDisplay,
+    .Enable_DTSMode         = MFC_Decoder_Enable_DTSMode,
+    .Set_QosRatio           = MFC_Decoder_Set_QosRatio,
+    .Enable_DualDPBMode     = MFC_Decoder_Enable_DualDPBMode,
+    .Enable_DynamicDPB      = MFC_Decoder_Enable_DynamicDPB,
 };
 
 /*
@@ -2220,6 +2258,7 @@ static ExynosVideoDecBufferOps defInbufOps = {
     .Clear_RegisteredBuffer = MFC_Decoder_Clear_RegisteredBuffer_Inbuf,
     .Clear_Queue            = MFC_Decoder_Clear_Queued_Inbuf,
     .Cleanup_Buffer         = MFC_Decoder_Cleanup_Buffer_Inbuf,
+    .Apply_RegisteredBuffer = NULL,
 };
 
 /*
@@ -2242,6 +2281,7 @@ static ExynosVideoDecBufferOps defOutbufOps = {
     .Clear_RegisteredBuffer = MFC_Decoder_Clear_RegisteredBuffer_Outbuf,
     .Clear_Queue            = MFC_Decoder_Clear_Queued_Outbuf,
     .Cleanup_Buffer         = MFC_Decoder_Cleanup_Buffer_Outbuf,
+    .Apply_RegisteredBuffer = NULL,
     .ExtensionEnqueue       = MFC_Decoder_ExtensionEnqueue_Outbuf,
     .ExtensionDequeue       = MFC_Decoder_ExtensionDequeue_Outbuf,
     .Enable_DynamicDPB      = MFC_Decoder_Enable_DynamicDPB,

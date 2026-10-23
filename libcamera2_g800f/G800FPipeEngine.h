@@ -682,6 +682,14 @@ private:
     int m_cameraId;
     std::atomic<bool> m_initialized;
     std::atomic<bool> m_previewRunning;
+    // Serializes shot-buffer writers (applyRequestSettings, writeFlashSeqMetadata,
+    // setAeFlashMode, cancelAutoFocus) against deinit(): pipe destroy unmaps the
+    // V4L2 buffers backing m_fliteShotExt[]/m_ispShotExt[], so a writer running
+    // concurrently with (or after) deinit() dereferences stale pointers
+    // (provider tombstone on P: SIGSEGV in applyRequestSettings writing ctl.aa.*).
+    // utils::Mutex is recursive — nested calls (e.g. deinit→endFlashSequence→
+    // writeFlashSeqMetadata) are safe.
+    Mutex m_engineLock;
     std::atomic<bool> m_reprocessing;
     std::atomic<bool> m_reprocNodesReady;  // Reprocessing nodes created+configured in startPreview
     std::atomic<bool> m_reprocBuffersReady; // Reprocessing buffers allocated in startPreview

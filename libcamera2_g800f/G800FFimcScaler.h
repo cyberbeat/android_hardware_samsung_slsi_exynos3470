@@ -74,9 +74,14 @@ public:
 
     // Scales a frame synchronously (blocks until FIMC is done).
     // srcFdY/srcFdVU = DMABUF fds of the source Y/VU planes (from SCP V4L2).
-    // dstFd = DMABUF fd of the destination buffer (from gralloc, single-plane).
+    // dstFd = DMABUF fd of the destination buffer (from gralloc).
+    // dstFdUV = DMABUF fd of the destination chroma plane for 2-plane
+    //           destinations (NV12M/NV21M dst fmt, e.g. video encoder
+    //           buffers which gralloc allocates as separate luma+chroma
+    //           dmabufs).  -1 for single-plane destinations (NV21/NV12).
     // For single-plane source (NV21): srcFdVU = -1.
-    status_t processFrame(int srcFdY, int srcFdVU, int dstFd);
+    status_t processFrame(int srcFdY, int srcFdVU, int dstFd,
+                          int dstFdUV = -1);
 
     // Closes the CSC handle and releases all resources.
     void close();
@@ -86,6 +91,7 @@ public:
 
     int getDstWidth() const { return m_dstW; }
     int getDstHeight() const { return m_dstH; }
+    unsigned int getDstFmt() const { return m_dstFmt; }
 
 private:
     void *m_cscHandle;     // csc_init() handle (CSC_HANDLE*)

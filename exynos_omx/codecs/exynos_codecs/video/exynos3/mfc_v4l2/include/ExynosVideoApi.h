@@ -249,6 +249,20 @@ typedef struct _ExynosVideoDecOps {
     ExynosVideoErrorType  (*Enable_SliceMode)(void *pHandle);
     ExynosVideoErrorType  (*Enable_SEIParsing)(void *pHandle);
     ExynosVideoErrorType  (*Get_FramePackingInfo)(void *pHandle, ExynosVideoFramePacking *pFramepacking);
+    /*
+     * ABI sync with hardware/samsung_slsi/exynos3470/include/ExynosVideoApi.h:
+     * the OMX layer allocates ExynosVideoDecOps with the extended layout and
+     * Exynos_Video_Register_Decoder() memcpy's OMX-size bytes out of defDecOps.
+     * Without these trailing slots the copy overreads into defInbufOps and the
+     * OMX-side Enable_DynamicDPB slot resolves to MFC_Decoder_Set_Geometry_Inbuf
+     * (garbage s_fmt with random sizeimage -> MFC instance closed/reopened,
+     * src_buf_size corrupted, capture REQBUFS rejected with state GOT_INST).
+     */
+    ExynosVideoErrorType  (*Set_ImmediateDisplay)(void *pHandle);
+    ExynosVideoErrorType  (*Enable_DTSMode)(void *pHandle);
+    ExynosVideoErrorType  (*Set_QosRatio)(void *pHandle, int ratio);
+    ExynosVideoErrorType  (*Enable_DualDPBMode)(void *pHandle);
+    ExynosVideoErrorType  (*Enable_DynamicDPB)(void *pHandle);
 } ExynosVideoDecOps;
 
 typedef struct _ExynosVideoEncOps {
@@ -263,9 +277,15 @@ typedef struct _ExynosVideoEncOps {
     ExynosVideoErrorType (*Set_FrameType)(void *pHandle, int frameType);
     ExynosVideoErrorType (*Set_FrameRate)(void *pHandle, int frameRate);
     ExynosVideoErrorType (*Set_BitRate)(void *pHandle, int bitRate);
+    /* ABI sync with hardware/samsung_slsi/exynos3470/include/ExynosVideoApi.h:
+     * OMX layout has Set_QpRange here and Set_QosRatio at the end; without
+     * them the register memcpy overreads and OMX-side Enable_PrependSpsPpsToIdr
+     * resolves to NULL / Set_QosRatio to a wrong function. */
+    ExynosVideoErrorType (*Set_QpRange)(void *pHandle, int QpMin, int QpMax);
     ExynosVideoErrorType (*Set_FrameSkip)(void *pHandle, int frameSkip);
     ExynosVideoErrorType (*Set_IDRPeriod)(void *pHandle, int period);
     ExynosVideoErrorType (*Enable_PrependSpsPpsToIdr)(void *pHandle);
+    ExynosVideoErrorType (*Set_QosRatio)(void *pHandle, int ratio);
 } ExynosVideoEncOps;
 
 typedef struct _ExynosVideoDecBufferOps {
@@ -287,6 +307,10 @@ typedef struct _ExynosVideoDecBufferOps {
     ExynosVideoErrorType  (*Clear_RegisteredBuffer)(void *pHandle);
     ExynosVideoErrorType  (*Clear_Queue)(void *pHandle);
     ExynosVideoErrorType  (*Cleanup_Buffer)(void *pHandle);
+    /* ABI sync: OMX layout has Apply_RegisteredBuffer here (slot between
+     * Cleanup_Buffer and ExtensionEnqueue); without it ExtensionEnqueue/
+     * ExtensionDequeue resolve to the wrong functions in the OMX layer. */
+    ExynosVideoErrorType  (*Apply_RegisteredBuffer)(void *pHandle);
     ExynosVideoErrorType  (*ExtensionEnqueue)(void *pHandle, unsigned char *pBuffer[], unsigned int *pFd[], unsigned int allocLen[], unsigned int dataSize[], int nPlanes, void *pPrivate);
     ExynosVideoErrorType  (*ExtensionDequeue)(void *pHandle, ExynosVideoBuffer *pVideoBuffer);
     ExynosVideoErrorType  (*Enable_DynamicDPB)(void *pHandle);

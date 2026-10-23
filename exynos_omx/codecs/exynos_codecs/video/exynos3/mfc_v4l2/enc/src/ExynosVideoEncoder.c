@@ -2307,11 +2307,13 @@ static ExynosVideoEncOps defEncOps = {
     .Set_FrameType              = MFC_Encoder_Set_FrameType,
     .Set_FrameRate              = MFC_Encoder_Set_FrameRate,
     .Set_BitRate                = MFC_Encoder_Set_BitRate,
+    .Set_QpRange                = NULL,
     .Set_FrameSkip              = MFC_Encoder_Set_FrameSkip,
     .Set_IDRPeriod              = MFC_Encoder_Set_IDRPeriod,
     .Set_FrameTag               = MFC_Encoder_Set_FrameTag,
     .Get_FrameTag               = MFC_Encoder_Get_FrameTag,
     .Enable_PrependSpsPpsToIdr  = MFC_Encoder_Enable_PrependSpsPpsToIdr,
+    .Set_QosRatio               = NULL,
 };
 
 /*

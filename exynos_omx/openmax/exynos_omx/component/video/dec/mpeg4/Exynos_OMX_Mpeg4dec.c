@@ -2385,9 +2385,12 @@ OSCL_EXPORT_REF OMX_ERRORTYPE Exynos_OMX_ComponentInit(OMX_HANDLETYPE hComponent
         Exynos_OSAL_Log(EXYNOS_LOG_ERROR, "OMX_ErrorBadParameter, Line:%d", __LINE__);
         goto EXIT;
     }
-    if (Exynos_OSAL_Strcmp(EXYNOS_OMX_COMPONENT_MPEG4_DEC, componentName) == 0) {
+    /* see Exynos_OMX_H264dec.c: accept the media_codecs.xml alias names */
+    if ((Exynos_OSAL_Strcmp(EXYNOS_OMX_COMPONENT_MPEG4_DEC, componentName) == 0) ||
+        (Exynos_OSAL_Strcmp("OMX.Exynos.mpeg4.dec", componentName) == 0)) {
         codecType = CODEC_TYPE_MPEG4;
-    } else if (Exynos_OSAL_Strcmp(EXYNOS_OMX_COMPONENT_H263_DEC, componentName) == 0) {
+    } else if ((Exynos_OSAL_Strcmp(EXYNOS_OMX_COMPONENT_H263_DEC, componentName) == 0) ||
+               (Exynos_OSAL_Strcmp("OMX.Exynos.h263.dec", componentName) == 0)) {
         codecType = CODEC_TYPE_H263;
     } else {
         ret = OMX_ErrorBadParameter;

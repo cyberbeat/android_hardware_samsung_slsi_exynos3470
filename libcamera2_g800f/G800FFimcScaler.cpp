@@ -180,7 +180,8 @@ status_t G800FFimcScaler::configure(int srcW, int srcH, unsigned int srcFmt,
     return NO_ERROR;
 }
 
-status_t G800FFimcScaler::processFrame(int srcFdY, int srcFdVU, int dstFd)
+status_t G800FFimcScaler::processFrame(int srcFdY, int srcFdVU,
+                                       int dstFd, int dstFdUV)
 {
     if (!m_cscHandle || !m_configured) {
         ALOGE("%s: not configured", __FUNCTION__);
@@ -191,8 +192,8 @@ status_t G800FFimcScaler::processFrame(int srcFdY, int srcFdVU, int dstFd)
         return BAD_VALUE;
     }
 
-    //ALOGV("%s: node=%d srcY=%d srcVU=%d dst=%d (start)",
-    //      __FUNCTION__, m_node, srcFdY, srcFdVU, dstFd);
+    //ALOGV("%s: node=%d srcY=%d srcVU=%d dst=%d dstUV=%d (start)",
+    //      __FUNCTION__, m_node, srcFdY, srcFdVU, dstFd, dstFdUV);
 
     /* 5. csc_set_src_buffer — DMABUF fds as void*[] (standard pattern).
      * srcBuf[] = { fd[0], fd[1], fd[2] }, mem_type = CSC_MEMORY_DMABUF.
@@ -208,14 +209,20 @@ status_t G800FFimcScaler::processFrame(int srcFdY, int srcFdVU, int dstFd)
         return UNKNOWN_ERROR;
     }
 
-    /* 6. csc_set_dst_buffer — gralloc NV21 single-plane: only fd[0]. */
+    /* 6. csc_set_dst_buffer — plane fds matching the dst format.
+     * Single-plane dst (NV21/NV12): only dstBuf[0].
+     * Multi-plane dst (NV12M/NV21M): dstBuf[0]=luma fd, dstBuf[1]=chroma fd.
+     * Video encoder buffers are allocated by gralloc as separate
+     * luma+chroma dmabufs (EXYNOS_*_420_SP_M); writing a packed
+     * single-plane image into the luma dmabuf overflows it by ~50%. */
     void *dstBuf[CSC_MAX_PLANES] = { NULL, NULL, NULL };
     dstBuf[0] = (void *)(intptr_t)dstFd;
+    dstBuf[1] = (dstFdUV >= 0) ? (void *)(intptr_t)dstFdUV : NULL;
 
     ret = csc_set_dst_buffer(m_cscHandle, dstBuf, CSC_MEMORY_DMABUF);
     if (ret != CSC_ErrorNone) {
-        ALOGE("%s: csc_set_dst_buffer failed: %d (dst=%d)",
-              __FUNCTION__, ret, dstFd);
+        ALOGE("%s: csc_set_dst_buffer failed: %d (dst=%d dstUV=%d)",
+              __FUNCTION__, ret, dstFd, dstFdUV);
         return UNKNOWN_ERROR;
     }
 

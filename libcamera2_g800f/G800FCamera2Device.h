@@ -253,7 +253,7 @@ private:
     G800FFimcScaler*        m_fimcScaler;  // FIMC M2M hardware scaler (preview path)
     G800FFimcScaler*        m_fimcVideoScaler;  // FIMC M2M hardware scaler (video path)
     G800FFimcScaler*        m_analysisScaler;  // FIMC M2M node 2 (callback path)
-    G800FFimcScaler*        m_stillScaler;     // FIMC M2M node 3 (still-JPEG scale)
+    G800FFimcScaler*        m_stillScaler;     // FIMC M2M node 1 (still-JPEG scale; node 3 has 1920-wide input limit)
     G800FExynosCameraBuffer* m_stillScaleBuf;  // scaled YUV for HW-JPEG input
     int                    m_stillScaleBufW, m_stillScaleBufH;
     int                    m_stillScaleSrcW, m_stillScaleSrcH;

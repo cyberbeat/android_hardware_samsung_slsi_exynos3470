@@ -29,7 +29,9 @@ exynos3_dirs := \
         libhwjpeg \
         libcsc \
         libexynosfimc_patch \
+        csc_test \
         libcamera2_g800f \
+        libkeymaster \
         exynos_omx
 #        libcamera2
 ##        mobicore \

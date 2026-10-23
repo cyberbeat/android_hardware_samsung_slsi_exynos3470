@@ -969,16 +969,33 @@ OMX_ERRORTYPE H264CodecDstSetup(OMX_COMPONENTTYPE *pOMXComponent)
     int i;
     (void)pEncOps;
     (void)pInbufOps;
-    (void)pExynosInputPort;
 
     FunctionIn();
 
     int OutBufferSize = pExynosOutputPort->portDefinition.format.video.nFrameWidth * pExynosOutputPort->portDefinition.format.video.nFrameHeight * 3 / 2;
+    /*
+     * On Android 10 the output port format dimensions are not populated
+     * before the first input frame arrives (metadata path), leaving
+     * OutBufferSize == 0. The MFC driver rejects s_fmt with sizeimage=0.
+     * The encoded stream can never exceed the raw input size, so fall
+     * back to the input port geometry, which is always configured.
+     */
+    if (OutBufferSize == 0)
+        OutBufferSize = pExynosInputPort->portDefinition.format.video.nFrameWidth * pExynosInputPort->portDefinition.format.video.nFrameHeight * 3 / 2;
     /* set geometry for output (dst) */
     if (pOutbufOps->Set_Geometry) {
-        /* output buffer info: only 2 config values needed */
-        bufferConf.eCompressionFormat = VIDEO_CODING_AVC;
-        bufferConf.nSizeImage = OutBufferSize;
+        /*
+         * libExynosVideoApi is compiled against the LEGACY
+         * ExynosVideoGeometry layout (no nStride/nAlignPlaneSize/
+         * nPlaneCnt): its nSizeImage sits at offset 8 (our nStride) and
+         * its eCompressionFormat at offset 28 (our nPlaneCnt).
+         * Mirror the values into both layouts.
+         */
+        Exynos_OSAL_Memset(&bufferConf, 0, sizeof(bufferConf));
+        bufferConf.nStride              = OutBufferSize; /* legacy nSizeImage */
+        bufferConf.nSizeImage           = OutBufferSize;
+        bufferConf.nPlaneCnt            = VIDEO_CODING_AVC; /* legacy eCompressionFormat */
+        bufferConf.eCompressionFormat   = VIDEO_CODING_AVC;
 
         if (pOutbufOps->Set_Geometry(pH264Enc->hMFCH264Handle.hMFCHandle, &bufferConf) != VIDEO_ERROR_NONE) {
             Exynos_OSAL_Log(EXYNOS_LOG_ERROR, "Failed to set geometry for output buffer");
