@@ -33,6 +33,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <utils/Log.h>
 #include <system/graphics.h>
 
@@ -477,6 +478,44 @@ static CSC_ERRORCODE conv_hw(
         if (exynos_fimc_convert(handle->csc_hw_handle) != 0) {
             ALOGE("%s:: exynos_fimc_convert() fail", __func__);
             ret = CSC_Error;
+        }
+        /*
+         * vb2 fence-fd ownership fix (leak from libexynosfimc_patch).
+         *
+         * Each VIDIOC_QBUF with V4L2_BUF_FLAG_USE_SYNC makes the kernel
+         * sync_fence_install() a fresh "vb2" fence fd into this process
+         * (videobuf2-core.c: q->timeline_max++, sync_fence_create("vb2")).
+         * The fd is returned via v4l2_buffer.reserved and copied by
+         * libexynosfimc into the CFimc context at offsets +0x50 (src)
+         * and +0x288 (dst) — confirmed by disassembly.
+         *
+         * Original exynos_fimc_convert() closed both fields:
+         *   if (fd >= 0) { close(fd); field = -1; }
+         * — with memset-0 init that was the close(0) crash our binary
+         * patch suppressed (blt→b). Side effect: real fence fds now
+         * leak (2 per convert, ~60/s at 30fps preview). We reimplement
+         * the ownership here with a corrected guard (fd > 0 skips both
+         * the memset-0 case and the -1 case) plus accounting logs.
+         */
+        {
+            static unsigned long s_convert_count = 0;
+            static unsigned long s_fences_closed  = 0;
+            volatile int *pSrcRel = (volatile int *)((char *)handle->csc_hw_handle + 0x50);
+            volatile int *pDstRel = (volatile int *)((char *)handle->csc_hw_handle + 0x288);
+            int srcRel = *pSrcRel;
+            int dstRel = *pDstRel;
+
+            s_convert_count++;
+            if (srcRel > 0) { close(srcRel); s_fences_closed++; }
+            if (dstRel > 0 && dstRel != srcRel) { close(dstRel); s_fences_closed++; }
+            *pSrcRel = -1;
+            *pDstRel = -1;
+
+            if (s_convert_count <= 10 || s_convert_count % 100 == 0 ||
+                (srcRel > 0 && srcRel == dstRel)) {
+                ALOGI("conv_hw: #%lu fences srcRel=%d dstRel=%d closed_total=%lu",
+                      s_convert_count, srcRel, dstRel, s_fences_closed);
+            }
         }
         break;
 #endif

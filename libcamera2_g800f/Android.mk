@@ -59,6 +59,7 @@ LOCAL_SHARED_LIBRARIES := \
     libion_exynos \
     libui \
     libcamera_metadata \
+    libsync \
     libjpeg \
     libhwjpeg \
     libcsc \
@@ -76,3 +77,10 @@ LOCAL_MODULE_TAGS      := optional
 LOCAL_PROPRIETARY_MODULE := true
 
 include $(BUILD_SHARED_LIBRARY)
+
+include $(CLEAR_VARS)
+LOCAL_MODULE := fenceenum
+LOCAL_MODULE_TAGS := optional
+LOCAL_SRC_FILES := fenceenum.c
+LOCAL_CFLAGS := -Wall
+include $(BUILD_EXECUTABLE)

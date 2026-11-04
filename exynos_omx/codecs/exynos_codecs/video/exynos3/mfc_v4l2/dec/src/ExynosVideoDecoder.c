@@ -1422,6 +1422,50 @@ EXIT:
 }
 
 /*
+ * Find the outbuf slot that was last enqueued with this dmabuf fd.
+ *
+ * The OMX-side slot bookkeeping is keyed by the buffer's virtual
+ * address, but that address is NOT stable for ANB handles on Q:
+ * LockANBHandle mmaps the dmabuf fresh on every lock and munmaps on
+ * unlock, so the same ANB surfaces under changing addresses and
+ * recycled addresses collide across different ANBs. Matching by vaddr
+ * then hands a new ANB a vb2 slot still attached to another buffer;
+ * the vb2 core reattaches (detach -> ion_iovmm_unmap) while the MFC
+ * firmware may still reference the old mapping as a DPB reference
+ * frame -> SYSMMU page fault -> kernel panic.
+ *
+ * The dmabuf fd is stable per ANB, so match by fd first. This keeps
+ * the stock invariant: one ANB <-> one OMX slot <-> one vb2 buffer <->
+ * one iovmm mapping for the whole session, so a re-queue never
+ * detaches a mapping the hardware still uses.
+ */
+static int MFC_Decoder_Find_Outbuf_ByFd(
+    void *pHandle,
+    int   fd)
+{
+    ExynosVideoDecContext *pCtx = (ExynosVideoDecContext *)pHandle;
+    int nIndex = -1;
+
+    if (pCtx == NULL)
+        goto EXIT;
+
+    if (fd <= 0)
+        goto EXIT;
+
+    for (nIndex = 0; nIndex < pCtx->nOutbufs; nIndex++) {
+        if ((pCtx->pOutbuf[nIndex].bQueued == VIDEO_FALSE) &&
+            (pCtx->pOutbuf[nIndex].planes[0].fd == fd))
+            break;
+    }
+
+    if (nIndex == pCtx->nOutbufs)
+        nIndex = -1;
+
+EXIT:
+    return nIndex;
+}
+
+/*
  * [Decoder Buffer OPS] Enqueue (Input)
  */
 static ExynosVideoErrorType MFC_Decoder_Enqueue_Inbuf(
@@ -1988,7 +2032,13 @@ static ExynosVideoErrorType MFC_Decoder_ExtensionEnqueue_Outbuf(
     pMutex = (pthread_mutex_t*)pCtx->pOutMutex;
     pthread_mutex_lock(pMutex);
 
-    index = MFC_Decoder_Find_Outbuf(pCtx, pBuffer[0]);
+    /* Slot identity: match by dmabuf fd (stable per ANB). Only fall
+     * back to the legacy vaddr match when no fd was supplied; with
+     * unstable ANB vaddrs (fresh mmap per lock on Q) a vaddr match can
+     * hit a slot recorded for a different buffer. */
+    index = MFC_Decoder_Find_Outbuf_ByFd(pCtx, pFd[0]);
+    if (index == -1 && pFd[0] <= 0)
+        index = MFC_Decoder_Find_Outbuf(pCtx, pBuffer[0]);
     if (index == -1) {
         ALOGV("%s: Failed to find index", __func__);
         index = MFC_Decoder_FindEmpty_Outbuf(pCtx);

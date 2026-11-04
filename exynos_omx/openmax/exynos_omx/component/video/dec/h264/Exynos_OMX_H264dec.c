@@ -61,37 +61,20 @@
 //#define FULL_FRAME_SEARCH
 
 /* H.264 Decoder Supported Levels & profiles */
+/*
+ * The framework enumerates supported profiles via
+ * OMX_IndexParamVideoProfileLevelQuerySupported only up to
+ * ACodec::kMaxIndicesToCheck (= 32, i.e. 33 entries) and silently
+ * stops after that. The stock 42-entry table (14 entries per profile)
+ * put High Profile at indices 28..41, so High L2..L4.2 were never
+ * enumerated and MediaCodecInfo reported NoSupport for e.g.
+ * avc1.64001F (High L3.1) — ExoPlayer then avoids the HW decoder for
+ * High Profile streams (720p/1080p) and falls back to SW decoding.
+ *
+ * High Profile comes first so all its levels fit into the enumeration
+ * window; rarely used low levels of Main/Baseline were dropped.
+ */
 EXYNOS_OMX_VIDEO_PROFILELEVEL supportedAVCProfileLevels[] ={
-    {OMX_VIDEO_AVCProfileBaseline, OMX_VIDEO_AVCLevel1},
-    {OMX_VIDEO_AVCProfileBaseline, OMX_VIDEO_AVCLevel1b},
-    {OMX_VIDEO_AVCProfileBaseline, OMX_VIDEO_AVCLevel11},
-    {OMX_VIDEO_AVCProfileBaseline, OMX_VIDEO_AVCLevel12},
-    {OMX_VIDEO_AVCProfileBaseline, OMX_VIDEO_AVCLevel13},
-    {OMX_VIDEO_AVCProfileBaseline, OMX_VIDEO_AVCLevel2},
-    {OMX_VIDEO_AVCProfileBaseline, OMX_VIDEO_AVCLevel21},
-    {OMX_VIDEO_AVCProfileBaseline, OMX_VIDEO_AVCLevel22},
-    {OMX_VIDEO_AVCProfileBaseline, OMX_VIDEO_AVCLevel3},
-    {OMX_VIDEO_AVCProfileBaseline, OMX_VIDEO_AVCLevel31},
-    {OMX_VIDEO_AVCProfileBaseline, OMX_VIDEO_AVCLevel32},
-    {OMX_VIDEO_AVCProfileBaseline, OMX_VIDEO_AVCLevel4},
-    {OMX_VIDEO_AVCProfileBaseline, OMX_VIDEO_AVCLevel41},
-    {OMX_VIDEO_AVCProfileBaseline, OMX_VIDEO_AVCLevel42},
-
-    {OMX_VIDEO_AVCProfileMain, OMX_VIDEO_AVCLevel1},
-    {OMX_VIDEO_AVCProfileMain, OMX_VIDEO_AVCLevel1b},
-    {OMX_VIDEO_AVCProfileMain, OMX_VIDEO_AVCLevel11},
-    {OMX_VIDEO_AVCProfileMain, OMX_VIDEO_AVCLevel12},
-    {OMX_VIDEO_AVCProfileMain, OMX_VIDEO_AVCLevel13},
-    {OMX_VIDEO_AVCProfileMain, OMX_VIDEO_AVCLevel2},
-    {OMX_VIDEO_AVCProfileMain, OMX_VIDEO_AVCLevel21},
-    {OMX_VIDEO_AVCProfileMain, OMX_VIDEO_AVCLevel22},
-    {OMX_VIDEO_AVCProfileMain, OMX_VIDEO_AVCLevel3},
-    {OMX_VIDEO_AVCProfileMain, OMX_VIDEO_AVCLevel31},
-    {OMX_VIDEO_AVCProfileMain, OMX_VIDEO_AVCLevel32},
-    {OMX_VIDEO_AVCProfileMain, OMX_VIDEO_AVCLevel4},
-    {OMX_VIDEO_AVCProfileMain, OMX_VIDEO_AVCLevel41},
-    {OMX_VIDEO_AVCProfileMain, OMX_VIDEO_AVCLevel42},
-
     {OMX_VIDEO_AVCProfileHigh, OMX_VIDEO_AVCLevel1},
     {OMX_VIDEO_AVCProfileHigh, OMX_VIDEO_AVCLevel1b},
     {OMX_VIDEO_AVCProfileHigh, OMX_VIDEO_AVCLevel11},
@@ -105,7 +88,28 @@ EXYNOS_OMX_VIDEO_PROFILELEVEL supportedAVCProfileLevels[] ={
     {OMX_VIDEO_AVCProfileHigh, OMX_VIDEO_AVCLevel32},
     {OMX_VIDEO_AVCProfileHigh, OMX_VIDEO_AVCLevel4},
     {OMX_VIDEO_AVCProfileHigh, OMX_VIDEO_AVCLevel41},
-    {OMX_VIDEO_AVCProfileHigh, OMX_VIDEO_AVCLevel42}};
+    {OMX_VIDEO_AVCProfileHigh, OMX_VIDEO_AVCLevel42},
+
+    {OMX_VIDEO_AVCProfileMain, OMX_VIDEO_AVCLevel3},
+    {OMX_VIDEO_AVCProfileMain, OMX_VIDEO_AVCLevel31},
+    {OMX_VIDEO_AVCProfileMain, OMX_VIDEO_AVCLevel32},
+    {OMX_VIDEO_AVCProfileMain, OMX_VIDEO_AVCLevel4},
+    {OMX_VIDEO_AVCProfileMain, OMX_VIDEO_AVCLevel41},
+    {OMX_VIDEO_AVCProfileMain, OMX_VIDEO_AVCLevel42},
+
+    {OMX_VIDEO_AVCProfileBaseline, OMX_VIDEO_AVCLevel1},
+    {OMX_VIDEO_AVCProfileBaseline, OMX_VIDEO_AVCLevel1b},
+    {OMX_VIDEO_AVCProfileBaseline, OMX_VIDEO_AVCLevel11},
+    {OMX_VIDEO_AVCProfileBaseline, OMX_VIDEO_AVCLevel12},
+    {OMX_VIDEO_AVCProfileBaseline, OMX_VIDEO_AVCLevel13},
+    {OMX_VIDEO_AVCProfileBaseline, OMX_VIDEO_AVCLevel2},
+    {OMX_VIDEO_AVCProfileBaseline, OMX_VIDEO_AVCLevel21},
+    {OMX_VIDEO_AVCProfileBaseline, OMX_VIDEO_AVCLevel22},
+    {OMX_VIDEO_AVCProfileBaseline, OMX_VIDEO_AVCLevel3},
+    {OMX_VIDEO_AVCProfileBaseline, OMX_VIDEO_AVCLevel31},
+    {OMX_VIDEO_AVCProfileBaseline, OMX_VIDEO_AVCLevel32},
+    {OMX_VIDEO_AVCProfileBaseline, OMX_VIDEO_AVCLevel4},
+    {OMX_VIDEO_AVCProfileBaseline, OMX_VIDEO_AVCLevel41}};
 
 static OMX_ERRORTYPE GetCodecInputPrivateData(OMX_PTR codecBuffer, void *pVirtAddr, OMX_U32 *dataSize)
 {
@@ -1899,7 +1903,14 @@ OMX_ERRORTYPE Exynos_H264Dec_DstIn(OMX_COMPONENTTYPE *pOMXComponent, EXYNOS_OMX_
                                 MFC_OUTPUT_BUFFER_PLANE, pDstInputData->bufferHeader);
     if (codecReturn != VIDEO_ERROR_NONE) {
         if (codecReturn != VIDEO_ERROR_WRONGBUFFERSIZE) {
-            Exynos_OSAL_Log(EXYNOS_LOG_ERROR, "%s : %d", __FUNCTION__, __LINE__);
+            Exynos_OSAL_Log(EXYNOS_LOG_ERROR,
+                "%s : %d addr=%p/%p fd=%d/%d allocLen=%u/%u dataLen=%u/%u",
+                __FUNCTION__, __LINE__,
+                pDstInputData->buffer.multiPlaneBuffer.dataBuffer[0],
+                pDstInputData->buffer.multiPlaneBuffer.dataBuffer[1],
+                pDstInputData->buffer.multiPlaneBuffer.fd[0],
+                pDstInputData->buffer.multiPlaneBuffer.fd[1],
+                nAllocLen[0], nAllocLen[1], dataLen[0], dataLen[1]);
             ret = (OMX_ERRORTYPE)OMX_ErrorCodecDecode;
         }
         goto EXIT;

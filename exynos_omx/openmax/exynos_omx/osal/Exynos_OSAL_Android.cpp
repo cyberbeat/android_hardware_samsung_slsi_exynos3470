@@ -300,7 +300,13 @@ OMX_ERRORTYPE Exynos_OSAL_LockANBHandle(
                 __func__, pfds[0], pfds[1], pfds[2],
                 vaddr[0], vaddr[1], vaddr[2]);
         } else if (mapper.lock(bufferHandle, usage, bounds, vaddr) != 0) {
-            Exynos_OSAL_Log(EXYNOS_LOG_ERROR, "%s: mapper.lock() fail", __func__);
+            Exynos_OSAL_Log(EXYNOS_LOG_ERROR,
+                "%s: mapper.lock() fail numFds=%d numInts=%d "
+                "fd=%d/%d/%d magic=0x%x fmt=0x%x usage=0x%x %dx%d stride=%d",
+                __func__, bufferHandle->numFds, bufferHandle->numInts,
+                priv_hnd->fd, priv_hnd->fd1, priv_hnd->fd2,
+                priv_hnd->magic, priv_hnd->format, priv_hnd->usage,
+                priv_hnd->width, priv_hnd->height, priv_hnd->stride);
             ret = OMX_ErrorUndefined;
             goto EXIT;
         }

@@ -102,13 +102,17 @@ G800FPipeEngine* G800FPipeEngine::s_activeInstance = NULL;
 // to the app-requested surface size (e.g. 1920x1080 → 320x240).
 // The BDS table is retained for reference and potential future use.
 const G800FPipeEngine::BdsEntry G800FPipeEngine::BDS_TABLE[] = {
-    { 16,  9, 1920, 1080 },  // Index 0: 16:9  (always used for rear camera)
-    {  4,  3, 1440, 1080 },  // Index 1: 4:3   (reference only)
-    {  1,  1, 1080, 1080 },  // Index 2: 1:1   (reference only)
-    {  3,  2, 1616, 1080 },  // Index 3: 3:2   (reference only)
-    {  5,  3, 1352, 1080 },  // Index 4: 5:3   (reference only)
-    { 16, 10, 1800, 1080 },  // Index 5: 16:10 (reference only)
-    { 11,  8, 1320, 1080 },  // Index 6: 11:8  (reference only)
+    // sensorW/H = stock zoomRef (g_previewBdsTable entry[5,6]): the
+    // bayer window of the 4:3 sensor matching the BDS output aspect.
+    // leader.input.crop must use these — a full 3264x2448 input into a
+    // non-4:3 output makes the ISP scale anisotropically (stretched image).
+    { 16,  9, 1920, 1080, 3264, 1836 },  // Index 0: 16:9  (always used for rear camera)
+    {  4,  3, 1440, 1080, 3264, 2448 },  // Index 1: 4:3   (reference only)
+    {  1,  1, 1080, 1080, 2448, 2448 },  // Index 2: 1:1   (reference only)
+    {  3,  2, 1616, 1080, 3264, 2176 },  // Index 3: 3:2   (reference only)
+    {  5,  4, 1352, 1080, 3060, 2448 },  // Index 4: 5:4   (reference only)
+    {  5,  3, 1800, 1080, 3264, 1958 },  // Index 5: 5:3   (reference only)
+    { 11,  9, 1320, 1080, 2992, 2448 },  // Index 6: 11:9  (reference only)
 };
 
 // ctl defaults written into every frame's shot metadata.  Leaving them 0
@@ -926,6 +930,10 @@ status_t G800FIspPipe::m_getBuffer()
             ALOGI("AFSTATE %d -> %d (afMode=%d fcount=%u)",
                   m_latestAfState, shot->shot.dm.aa.afState,
                   shot->shot.dm.aa.afMode, shot->shot.dm.request.frameCount);
+        if (shot->shot.dm.aa.aeState != m_latestAeState)
+            ALOGI("AESTATE %d -> %d (aeMode=%d fcount=%u)",
+                  m_latestAeState, shot->shot.dm.aa.aeState,
+                  shot->shot.dm.aa.aeMode, shot->shot.dm.request.frameCount);
         m_latestAfState     = shot->shot.dm.aa.afState;
         m_latestAfMode      = shot->shot.dm.aa.afMode;
         m_latestAeState     = shot->shot.dm.aa.aeState;
@@ -1778,6 +1786,7 @@ G800FPipeEngine::G800FPipeEngine(int cameraId)
       m_lastReqSensorSensitivity(0),
       m_lastReqFocusDistance(0),
       m_afKickPending(false),
+      m_afTriggerArmed(false),
       m_reprocThreadRunning(false)
 {
     memset(m_fliteShotExt, 0, sizeof(m_fliteShotExt));
@@ -2124,23 +2133,33 @@ status_t G800FPipeEngine::startPreview(int previewW, int previewH)
         //     (from BDS table entry[5,6] = zoomRefW×zoomRefH, at zoom=0)
         //   bds = getPreviewBdsSize() = {0, 0, 1440, 1080}
         //     (from BDS table entry[7,8] = previewBdsW×previewBdsH)
-        //   leader.input.crop  = bayerCrop = 3264x2448 (NOT FLITE 3280x2458!)
+        //   leader.input.crop  = bayerCrop = zoomRef (BDS entry sensorW×sensorH)
+        //     For 16:9 BDS: {0,0,3264,1836} — the 16:9 window of the 4:3
+        //     sensor.  Using the full 3264x2448 makes the ISP scale
+        //     4:3 → 16:9 anisotropically → stretched preview/video.
         //   leader.output.crop = min(bayerCrop.w, bds.w) x min(bayerCrop.h, bds.h)
-        //     = min(3264, 1440) x min(2448, 1080) = 1440x1080
         //   capture[0]=SCC: input=leader.output, output=pictureW×pictureH
         //   capture[1]=SCP: input=leader.output, output=previewW×previewH
         //
-        // CRITICAL: leader.input must be 3264x2448 (SCC/Bayer crop),
-        //   NOT 3280x2458 (FLITE with padding).  The FLITE size
-        //   includes sensor padding (16px wider, 10px taller) that
-        //   is not part of the active image area.  We use
-        //   bayerCrop from the BDS table, which corresponds to the SCC size.
-        int bayerCropW = sccW;  // 3264 — from BDS table entry[5,6] at zoom=0
-        int bayerCropH = sccH;  // 2448
+        // CRITICAL: leader.input must be the Bayer/SCP coordinate space
+        //   (active image), NOT FLITE 3280x2458 (with padding).
+        int bayerCropW = sccW;   // front camera: native sensor size
+        int bayerCropH = sccH;
+        if (m_cameraId == 0) {
+            // Rear: sensor-side window matching the BDS output aspect
+            // (stock zoomRefW×zoomRefH, g_previewBdsTable entry[5,6]).
+            for (size_t t = 0; t < sizeof(BDS_TABLE) / sizeof(BDS_TABLE[0]); t++) {
+                if (BDS_TABLE[t].bdsW == bdsW && BDS_TABLE[t].bdsH == bdsH) {
+                    bayerCropW = BDS_TABLE[t].sensorW;
+                    bayerCropH = BDS_TABLE[t].sensorH;
+                    break;
+                }
+            }
+        }
         int leaderOutW = (bayerCropW < bdsW) ? bayerCropW : bdsW;
         int leaderOutH = (bayerCropH < bdsH) ? bayerCropH : bdsH;
         setNodeGroup(m_fliteShotExt[i], -1, 30/*ISP*/, 1,
-                     0, 0, bayerCropW, bayerCropH,  /* leader.input  = bayerCrop (3264x2448) */
+                     0, 0, bayerCropW, bayerCropH,  /* leader.input  = bayerCrop (sensor window, e.g. 3264x1836 for 16:9) */
                      0, 0, leaderOutW, leaderOutH); /* leader.output = min(bayerCrop, bds) */
         // capture[0] = SCC (picture)
         // Node-group layout:
@@ -3026,11 +3045,32 @@ void G800FPipeEngine::writeFlashSeqMetadata(int state)
     getPreviewBdsSize(m_previewW, m_previewH, &bdsW, &bdsH);
     int loW = wantScc ? bcw : ((bcw < bdsW) ? bcw : bdsW);
     int loH = wantScc ? bch : ((bch < bdsH) ? bch : bdsH);
+    // leader.input (bayerCrop) MUST be >= leader.output in each dimension:
+    // the BDS can only downscale — firmware asserts checkHeightRatio in
+    // [1.0,16.0] (ISP_BayerDownscalerProcessor.cpp:289) → PABORT → ISP dead
+    // → kernel BUG in interface_timer (fimc-is-interface.c:2155) → panic.
+    // Crash of 2026-11-03: leader.output went 3264x2448 while leader.input
+    // stayed at the 16:9 preview crop 3264x1836 (ratio 0.75 < 1.0).
+    // → SCC arming needs the full 4:3 bayer window; restore the preview
+    //   crop (BDS_TABLE sensor window, same lookup as startPreview) on
+    //   disarm.  Front camera: bayerCrop = native size = bcw×bch already.
+    int liW = bcw, liH = bch;
+    if (!wantScc && m_cameraId == 0) {
+        for (size_t t = 0; t < sizeof(BDS_TABLE) / sizeof(BDS_TABLE[0]); t++) {
+            if (BDS_TABLE[t].bdsW == bdsW && BDS_TABLE[t].bdsH == bdsH) {
+                liW = BDS_TABLE[t].sensorW;
+                liH = BDS_TABLE[t].sensorH;
+                break;
+            }
+        }
+    }
     for (int i = 0; i < NUM_FLITE_BUFFERS; i++) {
         camera2_shot_ext* s = m_fliteShotExt[i];
         if (!s) continue;
         camera2_node_group& ng = s->node_group;
         ng.capture[0].request = wantScc;
+        ng.leader.input.cropRegion[2]     = liW;
+        ng.leader.input.cropRegion[3]     = liH;
         ng.leader.output.cropRegion[2]    = loW;
         ng.leader.output.cropRegion[3]    = loH;
         ng.capture[0].input.cropRegion[2] = loW;
@@ -4243,6 +4283,13 @@ int G800FPipeEngine::applyRequestSettings(const camera_metadata_t* settings)
     // requests per the HAL3 spec) re-apply the identical block —
     // including restoring afMode after cancelAutoFocus() wrote OFF.
     afKick = (afMode != m_lastReqAfMode);
+    // Track an explicit trigger scan for result reporting: while armed,
+    // terminal dm AF states are surfaced as *_LOCKED (spec transition)
+    // rather than PASSIVE_* (ambient CAF states).
+    if (afTrigger == ANDROID_CONTROL_AF_TRIGGER_START)
+        m_afTriggerArmed = true;
+    else if (afTrigger == ANDROID_CONTROL_AF_TRIGGER_CANCEL)
+        m_afTriggerArmed = false;
     m_lastReqAfMode       = afMode;
     m_lastReqIspAfMode    = ispAfMode;
     m_lastReqAeMode       = ispAeMode;

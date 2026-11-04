@@ -300,8 +300,28 @@ int gralloc_lock_ycbcr(gralloc_module_t const* module,
         return 0;
     }
 
-    if (hnd->format == HAL_PIXEL_FORMAT_YCbCr_420_888 ||
-        hnd->format == HAL_PIXEL_FORMAT_YV12) {
+    if (hnd->format == HAL_PIXEL_FORMAT_YV12) {
+        /* YV12 geometry matching the Mali EGLImage consumer: chroma
+         * ROW stride = stride/2 RAW (the spec's ALIGN(stride/2,16)
+         * drifts 8 bytes/row at odd widths = diagonal green stripes),
+         * while the Cb plane OFFSET follows the spec c_size
+         * ALIGN(stride/2,16)*(h+1)/2. Cr offset = stride*vstride.
+         * Must match gralloc_alloc_framework_yuv(). */
+        uint8_t *base = (uint8_t *)hnd->base;
+        size_t ySize = hnd->stride * hnd->vstride;
+        size_t cStride = hnd->stride / 2;
+        size_t chromaH = (hnd->vstride + 1) / 2;
+        ycbcr->y = base;
+        ycbcr->ystride = hnd->stride;
+        ycbcr->cstride = cStride;
+        ycbcr->chroma_step = 1;  // separate Cr/Cb planes
+        // YV12: V (Cr) plane first, then U (Cb) plane
+        ycbcr->cr = base + ySize;
+        ycbcr->cb = base + ySize + ALIGN(hnd->stride / 2, 16) * chromaH;
+        return 0;
+    }
+
+    if (hnd->format == HAL_PIXEL_FORMAT_YCbCr_420_888) {
         // Single-plane YV12 layout: [Y: stride*h][Cb: cstride*h][Cr: cstride*h]
         // cstride = ALIGN(stride/2, 16)
         uint8_t *base = (uint8_t *)hnd->base;

@@ -506,6 +506,13 @@ public:
     // Last request's ANDROID_CONTROL_AF_MODE_* (for result echo +
     // afState mapping context).  Defaults to CONTINUOUS_PICTURE on cam0.
     int getLastReqAfMode() const { return m_lastReqAfMode; }
+    // Whether an AF-triggered scan is in flight: armed by
+    // ANDROID_CONTROL_AF_TRIGGER_START, disarmed by CANCEL.  While armed,
+    // terminal dm AF states must be reported as *_LOCKED (the HAL3 spec's
+    // trigger transition), not as PASSIVE_* ambient states — otherwise
+    // apps waiting for the trigger (e.g. Camera2's AFTriggerResult)
+    // never see a done state and hang with a greyed shutter.
+    bool isAfTriggerArmed() const { return m_afTriggerArmed; }
     int getLatestAeState() const;
     int getLatestAwbState() const;
     int getLatestFlashReady() const;
@@ -646,6 +653,8 @@ public:
         int ratioDen;   // Aspect ratio denominator
         int bdsW;       // BDS output width
         int bdsH;       // BDS output height
+        int sensorW;    // Sensor-side crop window width (stock zoomRefW)
+        int sensorH;    // Sensor-side crop window height (stock zoomRefH)
     };
     static const BdsEntry BDS_TABLE[];
     static int getPreviewBdsSize(int previewW, int previewH, int *bdsW, int *bdsH);
@@ -793,6 +802,8 @@ private:
     // (observed: first session worked only because the buffer-init trigger
     // leaked into early frames by timing luck).
     bool               m_afKickPending;
+    // AF-triggered scan in flight (see isAfTriggerArmed()).
+    bool               m_afTriggerArmed;
     // Parameter control block: holds the request-derived ctl
     // (applyRequestSettings + init defaults).  The flash state machine
     // NEVER writes here — it only touches the per-frame shot_ext buffers.

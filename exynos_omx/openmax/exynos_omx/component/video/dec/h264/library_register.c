@@ -52,6 +52,16 @@ OSCL_EXPORT_REF int Exynos_OMX_COMPONENT_Library_Register(ExynosRegisterComponen
     Exynos_OSAL_Strcpy(exynosComponents[1]->roles[0], EXYNOS_OMX_COMPONENT_H264_DEC_ROLE);
     exynosComponents[1]->totalRoleNum = MAX_COMPONENT_ROLE_NUM;
 
+    /* component 3 - media_codecs.xml alias (blob-core style name) */
+    Exynos_OSAL_Strcpy(exynosComponents[2]->componentName, EXYNOS_OMX_COMPONENT_H264_DEC_ALIAS);
+    Exynos_OSAL_Strcpy(exynosComponents[2]->roles[0], EXYNOS_OMX_COMPONENT_H264_DEC_ROLE);
+    exynosComponents[2]->totalRoleNum = MAX_COMPONENT_ROLE_NUM;
+
+    /* component 4 - media_codecs.xml alias, secure */
+    Exynos_OSAL_Strcpy(exynosComponents[3]->componentName, EXYNOS_OMX_COMPONENT_H264_DRM_DEC_ALIAS);
+    Exynos_OSAL_Strcpy(exynosComponents[3]->roles[0], EXYNOS_OMX_COMPONENT_H264_DEC_ROLE);
+    exynosComponents[3]->totalRoleNum = MAX_COMPONENT_ROLE_NUM;
+
 EXIT:
     FunctionOut();
 

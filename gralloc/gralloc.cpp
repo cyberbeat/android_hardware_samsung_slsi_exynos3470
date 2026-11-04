@@ -233,13 +233,6 @@ static int gralloc_alloc_rgb(int ionfd, int w, int h, int format, int usage,
     ALOGV("gralloc_alloc_rgb: OK fd=%d size=%zu bpp=%d stride=%d heap=0x%x", fd, size, bpp, *stride, heap_mask);
     *hnd = new private_handle_t(fd, size, usage | 0x08000000, w, h, format, *stride,
                                 vstride);
-    ALOGV("handle_dump: version=%d numFds=%d numInts=%d fd=%d fd1=%d fd2=%d magic=0x%x usage=0x%x size=%d offset=%d offset1=%d format=%d w=%d h=%d stride=%d vstride=%d base=%p base1=%p base2=%p handle=%d handle1=%d handle2=%d",
-          (*hnd)->version, (*hnd)->numFds, (*hnd)->numInts,
-          (*hnd)->fd, (*hnd)->fd1, (*hnd)->fd2, (*hnd)->magic, (*hnd)->usage,
-          (*hnd)->size, (*hnd)->offset, (*hnd)->offset1, (*hnd)->format,
-          (*hnd)->width, (*hnd)->height, (*hnd)->stride, (*hnd)->vstride,
-          (*hnd)->base, (*hnd)->base1, (*hnd)->base2,
-          (*hnd)->handle, (*hnd)->handle1, (*hnd)->handle2);
 
     return err;
 }
@@ -254,6 +247,20 @@ static int gralloc_alloc_framework_yuv(int ionfd, int w, int h, int format,
 
     switch (format) {
         case HAL_PIXEL_FORMAT_YV12:
+            /* YV12 geometry matching the Mali EGLImage consumer:
+             *   chroma ROW stride = stride/2 RAW (no 16-alignment) —
+             *     the spec's ALIGN(stride/2,16) makes the read drift
+             *     8 bytes/row = diagonal green stripes at odd widths.
+             *   Cb plane OFFSET = ALIGN(stride/2,16) * (h+1)/2 (spec
+             *     c_size); Cr offset = stride*h (spec).
+             * Writer (SoftwareRenderer via lock_ycbcr) and GPU must
+             * agree, so alloc and lock_ycbcr use the same hybrid. */
+            *stride = ALIGN(w, 16);
+            size = (*stride * h)
+                 + ALIGN(*stride / 2, 16) * ((h + 1) / 2)
+                 + (*stride / 2) * ((h + 1) / 2)
+                 + ext_size;
+            break;
         case HAL_PIXEL_FORMAT_EXYNOS_YCbCr_420_P:
         case HAL_PIXEL_FORMAT_YCbCr_420_888:
             *stride = ALIGN(w, 16);
@@ -315,10 +322,22 @@ static int gralloc_alloc_yuv(int ionfd, int w, int h, int format,
             }
         case HAL_PIXEL_FORMAT_EXYNOS_YCbCr_420_SP_M_TILED:
             {
-                size_t chroma_vstride = ALIGN(h / 2, 32);
-                luma_vstride = ALIGN(h, 32);
-                luma_size = luma_vstride * *stride + ext_size;
-                chroma_size = chroma_vstride * *stride + ext_size;
+                /* MFC v5 tiled-buffer geometry:
+                 *   stride  = ALIGN(w, 128)  = S5P_FIMV_NV12MT_HALIGN —
+                 *     the MFC v5 tiled row pitch (buf_width in the
+                 *     kernel driver). ALIGN(w, 64) mismatches it for
+                 *     widths that are 64- but not 128-aligned (e.g.
+                 *     426 = 240p) and shows as diagonal green stripes.
+                 *   vstride = ALIGN(h, 64)   = S5P_FIMV_NV12MT_VALIGN.
+                 * Plane sizes keep generous guard padding so the
+                 * dmabufs always satisfy the driver's capture plane
+                 * sizes ALIGN(w,128)*ALIGN(h,64) /
+                 * ALIGN(w,128)*ALIGN(h/2,64) (VIDIOC_QBUF EFAULT check
+                 * in vb2_ion_attach_dmabuf: dbuf->size < plane_size). */
+                *stride = ALIGN(w, 128);
+                luma_vstride = ALIGN(h, 64);
+                luma_size = ALIGN(h + 79, 64) * ALIGN(w + 151, 128) + ext_size;
+                chroma_size = ALIGN(h / 2 + 67, 64) * ALIGN(w + 143, 128) + ext_size;
                 planes = 2;
                 break;
             }

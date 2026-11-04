@@ -42,7 +42,9 @@
 
 #undef  EXYNOS_LOG_TAG
 #define EXYNOS_LOG_TAG    "EXYNOS_COMP_REGS"
-#define EXYNOS_LOG_OFF
+/* Logging stays enabled: the one-shot component registration summary
+ * (and dlopen/dlsym failures) are logged at ERROR level on codec init. */
+//#define EXYNOS_LOG_OFF
 #include "Exynos_OSAL_Log.h"
 
 OMX_ERRORTYPE Exynos_OMX_Component_Register(EXYNOS_OMX_COMPONENT_REGLIST **compList, OMX_U32 *compNum)
@@ -125,6 +127,13 @@ OMX_ERRORTYPE Exynos_OMX_Component_Register(EXYNOS_OMX_COMPONENT_REGLIST **compL
     Exynos_OSAL_Free(libName);
 
     closedir(dir);
+
+    /* one-shot summary of registered components (logged at ERROR level) */
+    Exynos_OSAL_Log(EXYNOS_LOG_ERROR, "registered %d components:", totalCompNum);
+    for (int i = 0; i < (int)totalCompNum; i++)
+        Exynos_OSAL_Log(EXYNOS_LOG_ERROR, "  [%d] %s (%s)", i,
+                        componentList[i].component.componentName,
+                        componentList[i].libName);
 
     *compList = componentList;
     *compNum = totalCompNum;

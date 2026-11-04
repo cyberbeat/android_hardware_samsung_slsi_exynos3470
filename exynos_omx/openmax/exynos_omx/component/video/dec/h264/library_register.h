@@ -33,12 +33,18 @@
 
 
 #define OSCL_EXPORT_REF __attribute__((visibility("default")))
-#define MAX_COMPONENT_NUM       2
+#define MAX_COMPONENT_NUM       4
 #define MAX_COMPONENT_ROLE_NUM  1
 
 /* H.264 */
 #define EXYNOS_OMX_COMPONENT_H264_DEC "OMX.Exynos.AVC.Decoder"
 #define EXYNOS_OMX_COMPONENT_H264_DRM_DEC "OMX.Exynos.AVC.Decoder.secure"
+/* media_codecs.xml alias names (blob-core style). The Samsung blob core
+ * mapped these onto our libs; the source core registers raw lib names, so
+ * without the aliases the XML∩registration merge drops the codec and AVC
+ * playback falls back to SW decoding. ComponentInit accepts both names. */
+#define EXYNOS_OMX_COMPONENT_H264_DEC_ALIAS "OMX.Exynos.avc.dec"
+#define EXYNOS_OMX_COMPONENT_H264_DRM_DEC_ALIAS "OMX.Exynos.avc.dec.secure"
 #define EXYNOS_OMX_COMPONENT_H264_DEC_ROLE "video_decoder.avc"
 
 

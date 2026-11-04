@@ -16,6 +16,7 @@
 
 #define LOG_TAG "G800FCamera2Device"
 #include <log/log.h>
+#include <sync/sync.h>
 
 #include "G800FCamera2Device.h"
 
@@ -849,6 +850,21 @@ int G800FCamera2Device::processCaptureRequest(camera3_capture_request_t *request
     }
     memcpy(qr.output_buffers, request->output_buffers,
            sizeof(camera3_stream_buffer_t) * request->num_output_buffers);
+
+    // acquire_fence ownership (camera3.h contract): the HAL must wait on
+    // the fence before reading/writing the buffer. We wait + close at
+    // request intake — after the wait the buffer is provably free, so
+    // returning release_fence=-1 is legal on all paths (including error
+    // and deferred-analysis paths). Previously the fd was never touched,
+    // leaking ~1-2 sync_fence fds per buffer in camera.provider.
+    for (uint32_t i = 0; i < qr.num_output_buffers; i++) {
+        camera3_stream_buffer_t *sb = &qr.output_buffers[i];
+        if (sb->acquire_fence >= 0) {
+            sync_wait(sb->acquire_fence, -1);
+            ::close(sb->acquire_fence);
+            sb->acquire_fence = -1;
+        }
+    }
 
     if (request->settings != NULL) {
         qr.settings = clone_camera_metadata(request->settings);
@@ -2297,6 +2313,10 @@ camera_metadata_t* G800FCamera2Device::buildResultMetadata(
             bool continuous =
                 (afMode == ANDROID_CONTROL_AF_MODE_CONTINUOUS_PICTURE ||
                  afMode == ANDROID_CONTROL_AF_MODE_CONTINUOUS_VIDEO);
+            // While an explicit AF_TRIGGER_START scan is in flight the spec
+            // requires the terminal LOCKED states — PASSIVE_* is only valid
+            // for ambient continuous AF without a pending trigger.
+            bool triggerArmed = m_pipeEngine->isAfTriggerArmed();
             switch (dmAfState) {
                 case 1:  // AA_AFSTATE_INACTIVE
                     afState = ANDROID_CONTROL_AF_STATE_INACTIVE;
@@ -2308,12 +2328,12 @@ camera_metadata_t* G800FCamera2Device::buildResultMetadata(
                     afState = ANDROID_CONTROL_AF_STATE_ACTIVE_SCAN;
                     break;
                 case 4:  // AA_AFSTATE_AF_ACQUIRED_FOCUS
-                    afState = continuous
+                    afState = (continuous && !triggerArmed)
                             ? ANDROID_CONTROL_AF_STATE_PASSIVE_FOCUSED
                             : ANDROID_CONTROL_AF_STATE_FOCUSED_LOCKED;
                     break;
                 case 5:  // AA_AFSTATE_AF_FAILED_FOCUS
-                    afState = continuous
+                    afState = (continuous && !triggerArmed)
                             ? ANDROID_CONTROL_AF_STATE_PASSIVE_UNFOCUSED
                             : ANDROID_CONTROL_AF_STATE_NOT_FOCUSED_LOCKED;
                     break;
@@ -2333,16 +2353,22 @@ camera_metadata_t* G800FCamera2Device::buildResultMetadata(
                                                 : m_pipeEngine->getLatestAeState();
             if (dmAeState >= 1 && dmAeState <= 6)
                 aeStateResult = dmAeState - 1;
-            // While our flash sequence is metering (pre-flash AE/AF converge,
-            // state < READY) report AE_STATE=PRECAPTURE.  The API1
-            // CaptureSequencer only holds the still request while AE is in
-            // PRECAPTURE — if it sees CONVERGED/FLASH_REQUIRED early it submits
-            // the still immediately and our ~1.6s metering then runs inside the
-            // capture's hard 4s budget (kMaxTimeoutsForCaptureEnd) → timeout →
-            // frozen preview.  Reporting PRECAPTURE moves the metering into the
-            // precapture phase so the still only has to arm+fire+encode.
+            // While our flash sequence is in its early phases
+            // (START/ON/METERING — the AE metering bursts) report
+            // AE_STATE=PRECAPTURE.  The API1 CaptureSequencer only holds
+            // the still request while AE is in PRECAPTURE — if it sees
+            // CONVERGED/FLASH_REQUIRED immediately it submits the still
+            // before metering even started.  From AF_WAIT on the AE
+            // metering is done (firmware reports aeState=LOCKED), so we
+            // pass the real state through: CameraX then has ~2.2s of
+            // internal delay before submitting the still, which now
+            // overlaps with AF_WAIT+READY — the request parks in
+            // pumpPreviewWhileFlashMetering() and fires at CAPTURE.
+            // (Measured: still arrives ~0.3s after CONVERGED for
+            // Open Camera, ~2.2s for CameraX — holding PRECAPTURE until
+            // READY pushed Fossify's flash photo to ~5.8s total.)
             if (m_pipeEngine->isFlashSequenceActive() &&
-                    m_pipeEngine->getFlashSeqState() < G800FPipeEngine::FLASH_SEQ_READY)
+                    m_pipeEngine->getFlashSeqState() < G800FPipeEngine::FLASH_SEQ_AF_WAIT)
                 aeStateResult = ANDROID_CONTROL_AE_STATE_PRECAPTURE;
         }
         add_camera_metadata_entry(meta, ANDROID_CONTROL_AE_MODE, &aeModeResult, 1);
