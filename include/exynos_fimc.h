@@ -145,18 +145,21 @@ int exynos_fimc_convert(void *handle);
 int exynos_fimc_stop_exclusive(void *handle);
 
 /*
- * Run exclusive FIMC conversion.
+ * Run exclusive FIMC conversion — ASYNC: returns after submission,
+ * the job runs in hardware.
+ * src/dst_imgs: fill fd triple + fences; acquireFenceFd is consumed,
+ * releaseFenceFd is the completion fence afterwards.
  * @param handle: FIMC handle
  * Return: 0 on success, non-zero on failure.
  */
-int exynos_fimc_run_exclusive(void *handle);
+int exynos_fimc_run_exclusive(void *handle, void *src_img, void *dst_img);
 
 /*
- * Configure exclusive FIMC session.
- * @param handle: FIMC handle
- * Return: 0 on success, non-zero on failure.
+ * Configure exclusive FIMC session — commits the formats from the
+ * img structs. (Not strictly required: set_src/dst_format plus the
+ * lazy reconfigure inside run_cover the same case.)
  */
-int exynos_fimc_config_exclusive(void *handle);
+int exynos_fimc_config_exclusive(void *handle, void *src_img, void *dst_img);
 
 /*
  * Wait for frame completion in exclusive mode.

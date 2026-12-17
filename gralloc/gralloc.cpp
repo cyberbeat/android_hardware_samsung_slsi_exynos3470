@@ -391,6 +391,11 @@ static int gralloc_alloc_yuv(int ionfd, int w, int h, int format,
             *hnd = new private_handle_t(fd, fd1, luma_size, usage | 0x08000000, w, h, format,
                                         *stride, luma_vstride);
         }
+        /* chromaSize carries the chroma plane length: the mali blob
+         * (SmartBuffer_Alloc) uses it as the ion-alloc/mmap length of
+         * the chroma planes. Without it every NV12T EGLImage creation
+         * fails with EINVAL → black video. */
+        (*hnd)->chromaSize = chroma_size;
     }
     return err;
 

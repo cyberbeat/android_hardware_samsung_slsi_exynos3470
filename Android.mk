@@ -23,6 +23,7 @@ exynos3_dirs := \
         libsecurepath \
         libstagefrighthw \
         libswconverter \
+        libhwc2 \
         libexynosutils \
         libv4l2 \
         gralloc \
@@ -32,6 +33,7 @@ exynos3_dirs := \
         csc_test \
         libcamera2_g800f \
         libkeymaster \
+        egltest \
         exynos_omx
 #        libcamera2
 ##        mobicore \

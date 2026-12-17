@@ -49,7 +49,8 @@ namespace android {
 G800FFimcScaler::G800FFimcScaler()
     : m_cscHandle(NULL), m_node(0), m_configured(false),
       m_srcW(0), m_srcH(0), m_srcFmt(0),
-      m_dstW(0), m_dstH(0), m_dstFmt(0) {}
+      m_dstW(0), m_dstH(0), m_dstFmt(0),
+      m_cropX(0), m_cropY(0), m_cropW(0), m_cropH(0) {}
 
 G800FFimcScaler::~G800FFimcScaler()
 {
@@ -94,7 +95,8 @@ status_t G800FFimcScaler::open(int node)
 }
 
 status_t G800FFimcScaler::configure(int srcW, int srcH, unsigned int srcFmt,
-                                     int dstW, int dstH, unsigned int dstFmt)
+                                     int dstW, int dstH, unsigned int dstFmt,
+                                     const int *crop)
 {
     if (!m_cscHandle) {
         ALOGE("%s: not open", __FUNCTION__);
@@ -121,7 +123,26 @@ status_t G800FFimcScaler::configure(int srcW, int srcH, unsigned int srcFmt,
     unsigned int cropH = (unsigned int)srcH;
     unsigned int cropLeft = 0;
     unsigned int cropTop = 0;
-    if (srcW > 0 && srcH > 0 && dstW > 0 && dstH > 0) {
+    if (crop != NULL && crop[2] > 0 && crop[3] > 0) {
+        /* Explicit source rect (still zoom crop) — clamped to the source,
+         * even-aligned for the packed YUV formats. */
+        int x = crop[0] & ~1, y = crop[1] & ~1;
+        int w = crop[2] & ~1, h = crop[3] & ~1;
+        if (x < 0) x = 0;
+        if (y < 0) y = 0;
+        if (x + w > srcW) x = srcW - w;
+        if (y + h > srcH) y = srcH - h;
+        if (x < 0) x = 0;
+        if (y < 0) y = 0;
+        if (w > srcW) w = srcW;
+        if (h > srcH) h = srcH;
+        cropLeft = (unsigned int)x;
+        cropTop  = (unsigned int)y;
+        cropW    = (unsigned int)w;
+        cropH    = (unsigned int)h;
+        ALOGI("%s: explicit src crop %dx%d at (%d,%d) → dst %dx%d",
+              __FUNCTION__, cropW, cropH, cropLeft, cropTop, dstW, dstH);
+    } else if (srcW > 0 && srcH > 0 && dstW > 0 && dstH > 0) {
         unsigned int srcRatio = (unsigned int)(srcW * 1000 / srcH);
         unsigned int dstRatio = (unsigned int)(dstW * 1000 / dstH);
         if (srcRatio != dstRatio) {
@@ -173,6 +194,8 @@ status_t G800FFimcScaler::configure(int srcW, int srcH, unsigned int srcFmt,
 
     m_srcW = srcW; m_srcH = srcH; m_srcFmt = srcFmt;
     m_dstW = dstW; m_dstH = dstH; m_dstFmt = dstFmt;
+    m_cropX = (int)cropLeft; m_cropY = (int)cropTop;
+    m_cropW = (int)cropW;    m_cropH = (int)cropH;
     m_configured = true;
 
     ALOGI("%s: configured ok (node=%d, handle=%p)",

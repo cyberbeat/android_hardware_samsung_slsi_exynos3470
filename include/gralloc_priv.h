@@ -82,9 +82,13 @@ struct private_handle_t {
     // ints
     int     magic;
     int     usage;
-    int     size;
-    int     offset;
-    int     offset1;
+    int     size;        /* luma plane mmap length (mali
+                           *  SmartBuffer_Alloc: ion alloc len[0]) */
+    int     chromaSize;   /* chroma plane mmap length (mali
+                           *  SmartBuffer_Alloc: ion alloc len[1]; if 0,
+                           *  mali ion_alloc(len=0) fails with EINVAL →
+                           *  black NV12T video) */
+    int     offset1;      /* unused */
     int     format;
     int     width;
     int     height;
@@ -113,7 +117,7 @@ struct private_handle_t {
      * translate them. This matches the proprietary gralloc ABI. */
     private_handle_t(int fd, int size, int usage) :
         fd(fd), fd1(-1), fd2(-1), magic(sMagic), usage(usage), size(size),
-        offset(0), offset1(0), format(0), width(0), height(0), stride(0),
+        chromaSize(0), offset1(0), format(0), width(0), height(0), stride(0),
         vstride(0), base(0), base1(0), base2(0), handle(0), handle1(0),
         handle2(0)
     {
@@ -125,7 +129,7 @@ struct private_handle_t {
     private_handle_t(int fd, int size, int usage, int w,
                      int h, int format, int stride, int vstride) :
         fd(fd), fd1(-1), fd2(-1), magic(sMagic), usage(usage), size(size),
-        offset(0), offset1(0), format(format), width(w), height(h),
+        chromaSize(0), offset1(0), format(format), width(w), height(h),
         stride(stride), vstride(vstride), base(0), base1(0), base2(0),
         handle(0), handle1(0), handle2(0)
     {
@@ -137,7 +141,7 @@ struct private_handle_t {
     private_handle_t(int fd, int fd1, int size, int usage, int w,
                      int h, int format, int stride, int vstride) :
         fd(fd), fd1(fd1), fd2(-1), magic(sMagic), usage(usage), size(size),
-        offset(0), offset1(0), format(format), width(w), height(h),
+        chromaSize(0), offset1(0), format(format), width(w), height(h),
         stride(stride), vstride(vstride), base(0), base1(0), base2(0),
         handle(0), handle1(0), handle2(0)
     {
@@ -149,7 +153,7 @@ struct private_handle_t {
     private_handle_t(int fd, int fd1, int fd2, int size, int usage, int w,
                      int h, int format, int stride, int vstride) :
         fd(fd), fd1(fd1), fd2(fd2), magic(sMagic), usage(usage), size(size),
-        offset(0), offset1(0), format(format), width(w), height(h),
+        chromaSize(0), offset1(0), format(format), width(w), height(h),
         stride(stride), vstride(vstride), base(0), base1(0), base2(0),
         handle(0), handle1(0), handle2(0)
     {

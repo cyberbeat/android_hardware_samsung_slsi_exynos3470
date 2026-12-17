@@ -129,10 +129,13 @@ G800FCamera2Device::G800FCamera2Device(int cameraId, const hw_module_t* module)
       m_analysisScaler(NULL),
       m_stillScaler(NULL),
       m_stillScaleBuf(NULL),
+      m_stillScaleSrcBounce(NULL),
+      m_stillScaleSrcBounceSize(0),
       m_stillScaleBufW(0),
       m_stillScaleBufH(0),
       m_stillScaleSrcW(0),
       m_stillScaleSrcH(0),
+      m_stillScaleSrcCrop{0, 0, 0, 0},
       m_stillScaleSrcFmt(0),
       m_stillFimcFailed(false),
       m_fimcFailed(false),
@@ -146,6 +149,7 @@ G800FCamera2Device::G800FCamera2Device(int cameraId, const hw_module_t* module)
       m_analysisStream(NULL),
       m_videoStream(NULL),
       m_captureStream(NULL),
+      m_yuvCaptureStream(NULL),
       m_lastJpegSize(0),
       m_previewStarted(false),
       m_captureThreadRunning(false),
@@ -185,6 +189,7 @@ struct CleanupPayload {
     G800FFimcScaler  *sscaler;
     G800FExynosCameraBuffer *abounce;
     G800FExynosCameraBuffer *sbuf;
+    G800FExynosCameraBuffer *sbounce;
 };
 
 static void *cleanupThreadFunc(void *arg)
@@ -201,6 +206,7 @@ static void *cleanupThreadFunc(void *arg)
     if (p->sscaler) delete p->sscaler;
     if (p->abounce) delete p->abounce;
     if (p->sbuf)    delete p->sbuf;
+    if (p->sbounce) delete p->sbounce;
     ALOGI("asyncCleanup: async pipe engine deinit complete");
     {
         Mutex::Autolock l(s_cleanupLock);
@@ -393,6 +399,7 @@ int G800FCamera2Device::close()
         payload->sscaler = m_stillScaler;
         payload->abounce = m_analysisBounce;
         payload->sbuf    = m_stillScaleBuf;
+        payload->sbounce = m_stillScaleSrcBounce;
         m_pipeEngine      = NULL;
         m_fimcScaler      = NULL;
         m_fimcVideoScaler = NULL;
@@ -400,6 +407,8 @@ int G800FCamera2Device::close()
         m_stillScaler     = NULL;
         m_analysisBounce  = NULL;
         m_stillScaleBuf   = NULL;
+        m_stillScaleSrcBounce = NULL;
+        m_stillScaleSrcBounceSize = 0;
         m_analysisBounceW = 0;
         m_analysisBounceH = 0;
         m_stillScaleBufW  = 0;
@@ -431,6 +440,7 @@ int G800FCamera2Device::close()
             if (payload->sscaler) delete payload->sscaler;
             if (payload->abounce) delete payload->abounce;
             if (payload->sbuf)    delete payload->sbuf;
+            if (payload->sbounce) delete payload->sbounce;
             delete payload;
         }
         pthread_attr_destroy(&attr);
@@ -458,6 +468,7 @@ int G800FCamera2Device::close()
     m_previewStream = NULL;
     m_analysisStream = NULL;
     m_captureStream = NULL;
+    m_yuvCaptureStream = NULL;
     return 0;
 }
 
@@ -546,11 +557,20 @@ int G800FCamera2Device::configureStreams(camera3_stream_configuration_t *stream_
     camera3_stream_t *analysis = NULL;
     camera3_stream_t *video = NULL;
     camera3_stream_t *capture = NULL;
+    camera3_stream_t *yuvCapture = NULL;
     int previewCount = 0, captureCount = 0;
+    bool wasImplDefined[4] = { false, false, false, false };
+
+    // First pass: validate/translate formats and identify the video stream.
+    // Preview selection is deliberately NOT order-based: Camera2's
+    // LIMITED_YUV path often puts the full-size YUV ImageReader before the
+    // preview Surface in the stream list.
     for (uint32_t i = 0; i < stream_list->num_streams; i++) {
         camera3_stream_t *s = stream_list->streams[i];
         if (s == NULL || s->stream_type != CAMERA3_STREAM_OUTPUT)
             return -EINVAL;
+        if (i < 4)
+            wasImplDefined[i] = (s->format == HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED);
         if (s->format == HAL_PIXEL_FORMAT_BLOB) {
             captureCount++;
             if (capture == NULL)
@@ -560,23 +580,11 @@ int G800FCamera2Device::configureStreams(camera3_stream_configuration_t *stream_
                    s->format == HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED ||
                    s->format == HAL_PIXEL_FORMAT_RGBA_8888 ||
                    s->format == HAL_PIXEL_FORMAT_RGBX_8888) {
-            /* Video stream detection:
-             * - IMPLEMENTATION_DEFINED with GRALLOC_USAGE_HW_VIDEO_ENCODER
-             * - YCbCr_420_888 with VIDEO_ENCODER usage
-             * Video streams are treated like preview (same SCP source),
-             * but tracked separately so SCP is configured to max(preview,video)
-             * and servePreviewRequest serves both streams. */
             bool isVideo = (s->usage & GRALLOC_USAGE_HW_VIDEO_ENCODER) != 0;
-            if (isVideo && video == NULL) {
+            if (isVideo && video == NULL)
                 video = s;
-                previewCount++;  // video counts as a non-BLOB output stream
-            } else {
-                previewCount++;
-                if (preview == NULL)
-                    preview = s;
-                else if (analysis == NULL)
-                    analysis = s;
-            }
+            previewCount++;  // all non-BLOB outputs count against the preview/YUV limit
+
             /*
              * SCP produces NV21M (Y + interleaved VU).
              * convertingHalPreviewFormat(NV21M) → 0x11e
@@ -632,6 +640,58 @@ int G800FCamera2Device::configureStreams(camera3_stream_configuration_t *stream_
               (unsigned long long)s->usage, s->data_space, s->rotation,
               s->width, s->height, s->max_buffers);
     }
+
+    // Prefer the real preview Surface: IMPLEMENTATION_DEFINED/non-video,
+    // then any stream with compositor/texture usage.  This avoids treating
+    // a large CPU-read YUV ImageReader as preview merely because it appears
+    // first in the stream list.
+    for (uint32_t i = 0; i < stream_list->num_streams && preview == NULL; i++) {
+        camera3_stream_t *s = stream_list->streams[i];
+        if (s == capture || s == video)
+            continue;
+        if (i < 4 && wasImplDefined[i])
+            preview = s;
+    }
+    for (uint32_t i = 0; i < stream_list->num_streams && preview == NULL; i++) {
+        camera3_stream_t *s = stream_list->streams[i];
+        if (s == capture || s == video)
+            continue;
+        if (!(s->usage & GRALLOC_USAGE_SW_READ_MASK) &&
+            (s->usage & (GRALLOC_USAGE_HW_TEXTURE |
+                         GRALLOC_USAGE_HW_COMPOSER |
+                         GRALLOC_USAGE_HW_RENDER)))
+            preview = s;
+    }
+    for (uint32_t i = 0; i < stream_list->num_streams && preview == NULL; i++) {
+        camera3_stream_t *s = stream_list->streams[i];
+        if (s != capture && s != video)
+            preview = s;
+    }
+
+    // Classify the remaining YUV streams.  A substantially larger CPU-read
+    // YUV stream is the high-resolution still-capture ImageReader used by
+    // Camera2 LIMITED_YUV.  Small streams remain the preview-callback /
+    // analysis path.  This size heuristic avoids breaking Camera1 callback
+    // streams, which are normally preview-sized or smaller.
+    if (preview != NULL) {
+        long long previewArea = (long long)preview->width * preview->height;
+        for (uint32_t i = 0; i < stream_list->num_streams; i++) {
+            camera3_stream_t *s = stream_list->streams[i];
+            if (s == NULL || s == preview || s == video || s == capture)
+                continue;
+            bool isYuv = (s->format == HAL_PIXEL_FORMAT_YCbCr_420_888 ||
+                          s->format == HAL_PIXEL_FORMAT_YCRCB_420_SP);
+            long long area = (long long)s->width * s->height;
+            bool cpuRead = (s->usage & GRALLOC_USAGE_SW_READ_MASK) != 0;
+            if (isYuv && cpuRead && yuvCapture == NULL &&
+                    area > (previewArea * 3) / 2) {
+                yuvCapture = s;
+            } else if (analysis == NULL) {
+                analysis = s;
+            }
+        }
+    }
+
     if (preview == NULL)
         return -EINVAL;
 
@@ -646,14 +706,15 @@ int G800FCamera2Device::configureStreams(camera3_stream_configuration_t *stream_
               captureCount);
         return -EINVAL;
     }
-    ALOGI("%s: streams classified: preview=%d capture=%d analysis=%p video=%p",
-          __FUNCTION__, previewCount, captureCount, analysis, video);
+    ALOGI("%s: streams classified: preview=%d capture=%d analysis=%p video=%p yuvCapture=%p",
+          __FUNCTION__, previewCount, captureCount, analysis, video, yuvCapture);
 
     Mutex::Autolock l(m_lock);
     m_previewStream = preview;
     m_analysisStream = analysis;
     m_videoStream = video;
     m_captureStream = capture;
+    m_yuvCaptureStream = yuvCapture;
 
     preview->max_buffers = 4;  // NUM_SCP_BUFFERS
     if (video != NULL) {
@@ -669,6 +730,13 @@ int G800FCamera2Device::configureStreams(camera3_stream_configuration_t *stream_
         // SCC runs continuously at full-res (3264x2448).
         // The capture resolution is scaled during JPEG encoding.
     }
+    if (yuvCapture != NULL) {
+        // YUV still captures are asynchronous like JPEG captures.  Keep a
+        // small queue so the ImageReader does not stall while reprocessing.
+        yuvCapture->max_buffers = 4;
+        ALOGI("%s: YUV capture stream %dx%d", __FUNCTION__,
+              yuvCapture->width, yuvCapture->height);
+    }
 
     if (m_pipeEngine == NULL) {
         ALOGE("%s: pipeEngine not initialized", __FUNCTION__);
@@ -677,9 +745,9 @@ int G800FCamera2Device::configureStreams(camera3_stream_configuration_t *stream_
 
     ALOGI("%s: preview %dx%d fmt=0x%x capture=%p", __FUNCTION__,
           preview->width, preview->height, preview->format, capture);
-    ALOGI("%s: assignment: preview=%p analysis=%p video=%p capture=%p "
+    ALOGI("%s: assignment: preview=%p analysis=%p video=%p capture=%p yuvCapture=%p "
           "(preview max_buffers=%d, capture max_buffers=%d)",
-          __FUNCTION__, preview, analysis, video, capture,
+          __FUNCTION__, preview, analysis, video, capture, yuvCapture,
           preview->max_buffers, capture ? capture->max_buffers : -1);
 
     // SCP dimensions: BDS size for the aspect ratio of the preview size.
@@ -889,6 +957,28 @@ int G800FCamera2Device::processCaptureRequest(camera3_capture_request_t *request
     return NO_ERROR;
 }
 
+bool G800FCamera2Device::requestNeedsFlash(const QueuedRequest &qr,
+                                             bool hasCaptureBuffer) const
+{
+    if (m_cameraId != 0 || !hasCaptureBuffer || qr.settings == NULL)
+        return false;
+
+    camera_metadata_ro_entry_t e;
+    uint8_t flashMode = ANDROID_FLASH_MODE_OFF;
+    if (find_camera_metadata_ro_entry(qr.settings, ANDROID_FLASH_MODE, &e) == OK &&
+        e.count > 0)
+        flashMode = e.data.u8[0];
+    uint8_t aeMode = ANDROID_CONTROL_AE_MODE_ON;
+    if (find_camera_metadata_ro_entry(qr.settings, ANDROID_CONTROL_AE_MODE, &e) == OK &&
+        e.count > 0)
+        aeMode = e.data.u8[0];
+
+    bool autoFlash = (aeMode == ANDROID_CONTROL_AE_MODE_ON_AUTO_FLASH ||
+                      aeMode == ANDROID_CONTROL_AE_MODE_ON_AUTO_FLASH_REDEYE);
+    bool singleFlash = (flashMode == ANDROID_FLASH_MODE_SINGLE);
+    return autoFlash || singleFlash;
+}
+
 bool G800FCamera2Device::captureThreadLoop()
 {
     QueuedRequest qr;
@@ -922,9 +1012,7 @@ bool G800FCamera2Device::captureThreadLoop()
     // so this thread can immediately continue serving preview.
     bool hasCaptureBuffer = false;
     for (uint32_t i = 0; i < qr.num_output_buffers; i++) {
-        if (qr.output_buffers[i].stream == m_captureStream &&
-            m_captureStream != NULL &&
-            m_captureStream->format == HAL_PIXEL_FORMAT_BLOB) {
+        if (isCaptureStream(qr.output_buffers[i].stream)) {
             hasCaptureBuffer = true;
             break;
         }
@@ -959,8 +1047,9 @@ bool G800FCamera2Device::captureThreadLoop()
         // buffers later (without metadata → no ordering check), we satisfy
         // the framework's ordering requirement while keeping the async
         // capture worker.
+        qr.flashFired = requestNeedsFlash(qr, hasCaptureBuffer);
         camera_metadata_t *earlyMeta = buildResultMetadata(
-            qr, qr.shutter_timestamp, false, NULL);
+            qr, qr.shutter_timestamp, qr.flashFired, NULL);
         sendResult(qr.frame_number, NULL, 0, earlyMeta, qr.shutter_timestamp);
         qr.metadata_sent = true;
 
@@ -1240,9 +1329,7 @@ void G800FCamera2Device::handleRequest(QueuedRequest &qr)
     // Check if this request has a BLOB/JPEG capture buffer.
     bool hasCaptureBuffer = false;
     for (uint32_t i = 0; i < qr.num_output_buffers; i++) {
-        if (qr.output_buffers[i].stream == m_captureStream &&
-            m_captureStream != NULL &&
-            m_captureStream->format == HAL_PIXEL_FORMAT_BLOB) {
+        if (isCaptureStream(qr.output_buffers[i].stream)) {
             hasCaptureBuffer = true;
             break;
         }
@@ -1267,16 +1354,12 @@ void G800FCamera2Device::handleRequest(QueuedRequest &qr)
     // endFlashSequence() → the flash state machine stayed in DONE → aeMode/
     // awbMode stayed OFF (applyRequestSettings skips them while active) →
     // green-tinted preview until the 5 s watchdog fired.
-    qr.flashFired = false;
+    qr.flashFired = requestNeedsFlash(qr, hasCaptureBuffer);
     if (m_cameraId == 0) {
-        int32_t flashMode = ANDROID_FLASH_MODE_OFF;
         int32_t aeMode = ANDROID_CONTROL_AE_MODE_ON;
         int32_t aePrecaptureTrigger = ANDROID_CONTROL_AE_PRECAPTURE_TRIGGER_IDLE;
         if (qr.settings != NULL) {
             camera_metadata_ro_entry_t entry;
-            if (find_camera_metadata_ro_entry(qr.settings,
-                                              ANDROID_FLASH_MODE, &entry) == OK && entry.count > 0)
-                flashMode = entry.data.u8[0];
             if (find_camera_metadata_ro_entry(qr.settings,
                                               ANDROID_CONTROL_AE_MODE, &entry) == OK && entry.count > 0)
                 aeMode = entry.data.u8[0];
@@ -1286,12 +1369,9 @@ void G800FCamera2Device::handleRequest(QueuedRequest &qr)
         }
         bool autoFlash = (aeMode == ANDROID_CONTROL_AE_MODE_ON_AUTO_FLASH ||
                           aeMode == ANDROID_CONTROL_AE_MODE_ON_AUTO_FLASH_REDEYE);
-        // ON_ALWAYS_FLASH and FLASH_MODE_TORCH are CONTINUOUS-light modes
-        // — the LED stays lit and must NOT trigger the
-        // preflash/strobe sequence.  Running the sequence here fired the
-        // main strobe on top of the already-lit scene → overexposed photo.
-        // Only SINGLE (and auto-flash's precapture path) arms the strobe.
-        bool singleFlash = (flashMode == ANDROID_FLASH_MODE_SINGLE);
+        // ON_ALWAYS_FLASH and FLASH_MODE_TORCH are continuous-light modes and
+        // must not arm the strobe path here; qr.flashFired already encodes
+        // the single/auto-flash still-capture decision.
         bool precaptureStart = (aePrecaptureTrigger == ANDROID_CONTROL_AE_PRECAPTURE_TRIGGER_START);
 
         // Precapture trigger starts the flash sequence (pre-flash on).
@@ -1305,8 +1385,7 @@ void G800FCamera2Device::handleRequest(QueuedRequest &qr)
         }
 
         // Still capture with flash: complete sequence (arm + capture)
-        if (hasCaptureBuffer && (autoFlash || singleFlash)) {
-            qr.flashFired = true;
+        if (qr.flashFired) {
             if (m_pipeEngine) {
                 // If sequence not yet active (no precapture trigger):
                 // start it now.
@@ -1427,8 +1506,21 @@ void G800FCamera2Device::handleRequest(QueuedRequest &qr)
     }
 
     if (hasCaptureBuffer) {
-        // Still capture: FrameSelector + asynchronous reprocessing
-        serveCaptureRequest(qr, previewFrame);
+        // Still capture: FrameSelector + asynchronous reprocessing.
+        // BLOB goes through the JPEG encoder; a large YUV ImageReader is
+        // the LIMITED_YUV software-JPEG path used by the stock Camera2 app.
+        bool hasYuvCaptureBuffer = false;
+        for (uint32_t i = 0; i < qr.num_output_buffers; i++) {
+            if (m_yuvCaptureStream != NULL &&
+                qr.output_buffers[i].stream == m_yuvCaptureStream) {
+                hasYuvCaptureBuffer = true;
+                break;
+            }
+        }
+        if (hasYuvCaptureBuffer)
+            serveYuvCaptureRequest(qr, previewFrame);
+        else
+            serveCaptureRequest(qr, previewFrame);
     } else {
         // Preview-only: deliver SCP frame directly
         servePreviewRequest(qr, previewFrame);
@@ -1532,12 +1624,22 @@ bool G800FCamera2Device::servePreviewRequest(QueuedRequest &qr, G800FFrame* prev
                     // inside the same dmabuf.
                     dstV4L2Fmt = V4L2_PIX_FMT_NV21;
                     dstLayoutOk = true;
+                } else if (hnd->format == HAL_PIXEL_FORMAT_BGRA_8888) {
+                    // SurfaceView preview (Camera2 app): BGRA in memory
+                    // maps to V4L2 BGR32 (kernel fimc-core format table,
+                    // libexynosutils HAL↔V4L2 mapping) — zero-copy
+                    // instead of the NEON fallback.
+                    dstV4L2Fmt = V4L2_PIX_FMT_BGR32;
+                    dstLayoutOk = true;
+                } else if (hnd->format == HAL_PIXEL_FORMAT_RGBA_8888) {
+                    dstV4L2Fmt = V4L2_PIX_FMT_RGB32;
+                    dstLayoutOk = true;
                 }
                 // Planar single-fd dst (YCbCr_420_888/YV12: Y+Cb+Cr in
                 // one dmabuf): a packed NV21 write lands VU inside the
-                // Cb region and leaves Cr zero → green photos.  Same
-                // for RGBA preview buffers.  dstLayoutOk stays false →
-                // NEON copyPreviewToStream handles the format properly.
+                // Cb region and leaves Cr zero → green photos.
+                // dstLayoutOk stays false → NEON copyPreviewToStream
+                // handles the format properly.
 
                 // Source: SCP NV21M 2-plane dmabuf fds
                 int srcFdY  = camBuf->dmaBufFd(0);
@@ -1888,6 +1990,333 @@ void G800FCamera2Device::errorAnalysisJob(AnalysisJob &job)
     sendResult(job.frame_number, sbs.data(), sbs.size(), NULL, 0);
 }
 
+void G800FCamera2Device::copyStillYuyvToStream(G800FExynosCameraBuffer *camBuf,
+                                                   buffer_handle_t outBuf,
+                                                   int srcW, int srcH,
+                                                   int width, int height,
+                                                   const int *crop)
+{
+    if (camBuf == NULL || outBuf == NULL)
+        return;
+
+    // m_module is the camera module, not gralloc.  Using it here makes the
+    // lock() call jump into an unrelated camera-module function and leaves
+    // the capture buffer unwritten (Y/U/V zero => green JPEG).
+    hw_module_t const *hwmod = NULL;
+    if (hw_get_module(GRALLOC_HARDWARE_MODULE_ID, &hwmod) != 0 || hwmod == NULL) {
+        ALOGE("%s: cannot get gralloc module", __FUNCTION__);
+        return;
+    }
+    const gralloc_module_t *grmod = reinterpret_cast<const gralloc_module_t*>(hwmod);
+
+    void *vaddr = NULL;
+    if (grmod->lock(grmod, outBuf,
+                    GRALLOC_USAGE_SW_WRITE_OFTEN | GRALLOC_USAGE_SW_READ_OFTEN,
+                    0, 0, width, height, &vaddr) != 0 || vaddr == NULL) {
+        ALOGE("%s: gralloc lock failed", __FUNCTION__);
+        return;
+    }
+
+    private_handle_t *hnd = (private_handle_t *)outBuf;
+    int dstFormat = hnd->format;
+    int dstStride = hnd->stride;
+    if (dstStride <= 0 || dstStride < width)
+        dstStride = width;
+
+    void *dstY = vaddr;
+    void *dstC1 = NULL;
+    void *dstC2 = NULL;
+    grallocGetPlanePtrs(hnd, dstY, dstC1, dstC2);
+
+    uint8_t *src = reinterpret_cast<uint8_t*>(camBuf->planeVaddr(0));
+    if (src == NULL || dstY == NULL) {
+        ALOGE("%s: null plane (src=%p dstY=%p)", __FUNCTION__, src, dstY);
+        grmod->unlock(grmod, outBuf);
+        return;
+    }
+
+    // Initial crop: digital-zoom crop if supplied, otherwise full sensor.
+    int cropX = 0, cropY = 0, cropW = srcW, cropH = srcH;
+    if (crop != NULL && crop[2] > 0 && crop[3] > 0) {
+        cropX = crop[0];
+        cropY = crop[1];
+        cropW = crop[2];
+        cropH = crop[3];
+        if (cropX < 0) cropX = 0;
+        if (cropY < 0) cropY = 0;
+        if (cropX + cropW > srcW) cropW = srcW - cropX;
+        if (cropY + cropH > srcH) cropH = srcH - cropY;
+    }
+    if (cropW <= 0 || cropH <= 0) {
+        cropX = cropY = 0;
+        cropW = srcW;
+        cropH = srcH;
+    }
+
+    // Center-crop inside the zoom crop when the requested output aspect
+    // ratio differs.  This mirrors what scaleForJpeg()/FIMC does for JPEG.
+    long long srcRatio = (long long)cropW * 1000 / cropH;
+    long long dstRatio = (long long)width * 1000 / height;
+    if (srcRatio > dstRatio) {
+        int newW = (int)(((long long)cropH * width) / height) & ~1;
+        if (newW > 0 && newW < cropW) {
+            cropX += (cropW - newW) / 2;
+            cropW = newW;
+        }
+    } else if (srcRatio < dstRatio) {
+        int newH = (int)(((long long)cropW * height) / width) & ~1;
+        if (newH > 0 && newH < cropH) {
+            cropY += (cropH - newH) / 2;
+            cropH = newH;
+        }
+    }
+
+    // Luma: nearest-neighbor scale/crop.  YUYV luma byte for source pixel x
+    // is at x*2 (chroma occupies x*2+1 for even x and x*2+3 within a pair).
+    uint8_t *dstYp = (uint8_t *)dstY;
+    for (int row = 0; row < height; row++) {
+        int srcRow = cropY + (int)(((long long)row * cropH) / height);
+        if (srcRow >= srcH) srcRow = srcH - 1;
+        const uint8_t *srcRowPtr = src + srcRow * srcW * 2;
+        uint8_t *dstRowPtr = dstYp + row * dstStride;
+        for (int col = 0; col < width; col++) {
+            int srcCol = cropX + (int)(((long long)col * cropW) / width);
+            if (srcCol >= srcW) srcCol = srcW - 1;
+            dstRowPtr[col] = srcRowPtr[srcCol * 2];
+        }
+    }
+
+    int chromaRows = height / 2;
+    int chromaCols = width / 2;
+    if (dstC2 != NULL) {
+        // Planar output (YCbCr_420_888/YV12): Cb then Cr.
+        int cstride = ALIGN(dstStride / 2, 16);
+        uint8_t *dstU = (uint8_t *)dstC1;
+        uint8_t *dstV = (uint8_t *)dstC2;
+        for (int row = 0; row < chromaRows; row++) {
+            int srcRow = cropY + (int)(((long long)row * 2 * cropH) / height);
+            if (srcRow >= srcH) srcRow = srcH - 1;
+            const uint8_t *srcRowPtr = src + srcRow * srcW * 2;
+            uint8_t *dstURow = dstU + row * cstride;
+            uint8_t *dstVRow = dstV + row * cstride;
+            for (int col = 0; col < chromaCols; col++) {
+                int srcCol = cropX + (int)(((long long)col * 2 * cropW) / width);
+                srcCol &= ~1;
+                if (srcCol >= srcW) srcCol = srcW - 2;
+                dstURow[col] = srcRowPtr[srcCol * 2 + 1];
+                dstVRow[col] = srcRowPtr[srcCol * 2 + 3];
+            }
+        }
+    } else if (dstC1 != NULL) {
+        // Semi-planar output.  Exynos YCrCb formats are VU (NV21); other
+        // formats are written as UV (NV12).
+        bool vuOrder = (dstFormat == HAL_PIXEL_FORMAT_YCrCb_420_SP ||
+                        dstFormat == HAL_PIXEL_FORMAT_EXYNOS_YCrCb_420_SP_M ||
+                        dstFormat == HAL_PIXEL_FORMAT_EXYNOS_YCrCb_420_SP_M_FULL);
+        uint8_t *dstC = (uint8_t *)dstC1;
+        for (int row = 0; row < chromaRows; row++) {
+            int srcRow = cropY + (int)(((long long)row * 2 * cropH) / height);
+            if (srcRow >= srcH) srcRow = srcH - 1;
+            const uint8_t *srcRowPtr = src + srcRow * srcW * 2;
+            uint8_t *dstRow = dstC + row * dstStride;
+            for (int col = 0; col < chromaCols; col++) {
+                int srcCol = cropX + (int)(((long long)col * 2 * cropW) / width);
+                srcCol &= ~1;
+                if (srcCol >= srcW) srcCol = srcW - 2;
+                uint8_t u = srcRowPtr[srcCol * 2 + 1];
+                uint8_t v = srcRowPtr[srcCol * 2 + 3];
+                if (vuOrder) {
+                    dstRow[col * 2] = v;
+                    dstRow[col * 2 + 1] = u;
+                } else {
+                    dstRow[col * 2] = u;
+                    dstRow[col * 2 + 1] = v;
+                }
+            }
+        }
+    } else {
+        ALOGW("%s: unsupported YUV destination format 0x%x", __FUNCTION__, dstFormat);
+    }
+
+    grmod->unlock(grmod, outBuf);
+}
+
+bool G800FCamera2Device::serveYuvCaptureRequest(QueuedRequest &qr,
+                                                  G800FFrame* previewFrame)
+{
+    int reprocW = m_pipeEngine->getSccWidth();
+    int reprocH = m_pipeEngine->getSccHeight();
+
+    // Non-flash captures start reprocessing here.  Flash captures were
+    // already armed in handleRequest() before armFlashCapture(); a repeated
+    // request while active is harmless, so only start it when inactive.
+    bool reprocReady = m_pipeEngine->isReprocessingActive();
+    if (!reprocReady) {
+        status_t rerr = m_pipeEngine->requestStillCapture(reprocW, reprocH,
+                                                          qr.flashFired);
+        reprocReady = (rerr == NO_ERROR);
+        if (!reprocReady) {
+            ALOGE("%s: frame %d: requestStillCapture failed: %d",
+                  __FUNCTION__, qr.frame_number, rerr);
+        }
+    }
+
+    // Read digital zoom crop in sensor coordinates.  Invalid/missing crop
+    // means full frame; copyStillYuyvToStream additionally center-crops to
+    // the output aspect ratio.
+    int zoomCrop[4] = { 0, 0, reprocW, reprocH };
+    const int *zoomCropPtr = NULL;
+    if (qr.settings != NULL) {
+        camera_metadata_ro_entry_t cropEntry;
+        if (find_camera_metadata_ro_entry(qr.settings, ANDROID_SCALER_CROP_REGION,
+                                          &cropEntry) == OK && cropEntry.count >= 4) {
+            int x = cropEntry.data.i32[0];
+            int y = cropEntry.data.i32[1];
+            int w = cropEntry.data.i32[2];
+            int h = cropEntry.data.i32[3];
+            if (w > 0 && h > 0 && x >= 0 && y >= 0 &&
+                x + w <= reprocW && y + h <= reprocH) {
+                zoomCrop[0] = x;
+                zoomCrop[1] = y;
+                zoomCrop[2] = w;
+                zoomCrop[3] = h;
+                zoomCropPtr = zoomCrop;
+            }
+        }
+    }
+
+    // Flash captures prefer the warm SCC[0]/ISP[0] output of the same lit
+    // frame: its firmware applies flash-weighted AWB and it is available
+    // about a second earlier than the slow cold reproc output.
+    G800FFrame *warmFrame = NULL;
+    if (reprocReady && qr.flashFired) {
+        uint32_t target = m_pipeEngine->waitFlashReprocTarget(2500);
+        if (target != 0 &&
+            m_pipeEngine->getWarmCaptureFrame(&warmFrame, target, 2000) == NO_ERROR &&
+            warmFrame != NULL) {
+            ALOGI("%s: frame %d: warm-path YUV still fcount=%u",
+                  __FUNCTION__, qr.frame_number, (unsigned)warmFrame->frameCount);
+        }
+    }
+
+    G800FFrame *reprocFrame = NULL;
+    if (reprocReady && warmFrame == NULL) {
+        status_t werr = m_pipeEngine->getReprocessedFrame(&reprocFrame, 5000);
+        if (werr == NO_ERROR && reprocFrame != NULL && qr.flashFired) {
+            // The cold wait already identified the exact lit frame; retry the
+            // warm ring once before accepting the colder reproc output.
+            if (m_pipeEngine->getWarmCaptureFrame(&warmFrame,
+                    reprocFrame->frameCount, 800) == NO_ERROR && warmFrame != NULL) {
+                ALOGI("%s: frame %d: warm-path YUV still fcount=%u (reproc oracle)",
+                      __FUNCTION__, qr.frame_number, (unsigned)warmFrame->frameCount);
+            }
+        }
+    }
+
+    G800FFrame *stillFrame = warmFrame ? warmFrame : reprocFrame;
+    status_t err = (stillFrame != NULL) ? NO_ERROR : TIMED_OUT;
+    if (stillFrame == NULL || stillFrame->buffer == NULL) {
+        ALOGE("%s: frame %d: reprocessed frame unavailable: %d",
+              __FUNCTION__, qr.frame_number, err);
+
+        // Fallback: satisfy preview/video outputs from the preview frame and
+        // return the still buffer as an error.  This preserves preview instead
+        // of hanging the capture session if reprocessing fails.
+        G800FExynosCameraBuffer *camBuf = previewFrame ? previewFrame->buffer : NULL;
+        bool hasPreviewData = previewFrame && previewFrame->ownsPreviewData &&
+                              previewFrame->previewData[0] != NULL;
+        for (uint32_t i = 0; i < qr.num_output_buffers; i++) {
+            camera3_stream_buffer_t *sb = &qr.output_buffers[i];
+            buffer_handle_t buf = sb->buffer ? *sb->buffer : NULL;
+            sb->release_fence = -1;
+            if (m_yuvCaptureStream != NULL && sb->stream == m_yuvCaptureStream) {
+                sb->status = CAMERA3_BUFFER_STATUS_ERROR;
+                continue;
+            }
+            if (buf == NULL) {
+                sb->status = CAMERA3_BUFFER_STATUS_ERROR;
+                continue;
+            }
+            if (hasPreviewData) {
+                copyPreviewToStreamFromData(previewFrame->previewData[0],
+                                            previewFrame->previewData[1],
+                                            previewFrame->previewStride[0],
+                                            previewFrame->previewHeight,
+                                            buf, sb->stream->width, sb->stream->height);
+                sb->status = CAMERA3_BUFFER_STATUS_OK;
+            } else if (camBuf != NULL) {
+                copyPreviewToStream(camBuf, buf, sb->stream->width, sb->stream->height);
+                sb->status = CAMERA3_BUFFER_STATUS_OK;
+            } else {
+                sb->status = CAMERA3_BUFFER_STATUS_ERROR;
+            }
+        }
+        sendResult(qr.frame_number, qr.output_buffers, qr.num_output_buffers,
+                   NULL, qr.shutter_timestamp);
+        m_pipeEngine->finishStillCapture();
+        m_pipeEngine->releasePreviewFrame(previewFrame);
+        if (qr.flashFired)
+            m_pipeEngine->endFlashSequence();
+        return false;
+    }
+
+    G800FExynosCameraBuffer *reprocBuf = stillFrame->buffer;
+
+    // The lit frame is captured now; end the strobe before the comparatively
+    // slow CPU conversion, as in the JPEG path.
+    if (qr.flashFired)
+        m_pipeEngine->endFlashSequence();
+
+    for (uint32_t i = 0; i < qr.num_output_buffers; i++) {
+        camera3_stream_buffer_t *sb = &qr.output_buffers[i];
+        buffer_handle_t buf = sb->buffer ? *sb->buffer : NULL;
+        sb->release_fence = -1;
+        if (buf == NULL) {
+            sb->status = CAMERA3_BUFFER_STATUS_ERROR;
+            continue;
+        }
+
+        if (m_yuvCaptureStream != NULL && sb->stream == m_yuvCaptureStream) {
+            copyStillYuyvToStream(reprocBuf, buf, reprocW, reprocH,
+                                  sb->stream->width, sb->stream->height,
+                                  zoomCropPtr);
+            sb->status = CAMERA3_BUFFER_STATUS_OK;
+        } else if (previewFrame != NULL) {
+            bool hasPreviewData = previewFrame->ownsPreviewData &&
+                                  previewFrame->previewData[0] != NULL;
+            if (hasPreviewData) {
+                copyPreviewToStreamFromData(previewFrame->previewData[0],
+                                            previewFrame->previewData[1],
+                                            previewFrame->previewStride[0],
+                                            previewFrame->previewHeight,
+                                            buf, sb->stream->width, sb->stream->height);
+            } else if (previewFrame->buffer != NULL) {
+                copyPreviewToStream(previewFrame->buffer, buf,
+                                    sb->stream->width, sb->stream->height);
+            }
+            sb->status = CAMERA3_BUFFER_STATUS_OK;
+        } else {
+            sb->status = CAMERA3_BUFFER_STATUS_ERROR;
+        }
+    }
+
+    // Deliver the result before finishStillCapture(): joining the reproc
+    // thread can take ~1s and must not delay the app-visible capture result.
+    sendResult(qr.frame_number, qr.output_buffers, qr.num_output_buffers,
+               NULL, qr.shutter_timestamp);
+
+    if (reprocFrame != NULL)
+        m_pipeEngine->releaseReprocessingFrame(reprocFrame);
+    if (warmFrame != NULL)
+        m_pipeEngine->releaseCaptureFrame(warmFrame);
+    m_pipeEngine->releasePreviewFrame(previewFrame);
+    m_pipeEngine->finishStillCapture();
+
+    ALOGI("%s: frame %d: YUV still capture complete (%dx%d -> stream)",
+          __FUNCTION__, qr.frame_number, reprocW, reprocH);
+    return true;
+}
+
 bool G800FCamera2Device::serveCaptureRequest(QueuedRequest &qr, G800FFrame* previewFrame)
 {
     // BLOB stream buffer capacity = width * height bytes (BLOB format = 1 byte/pixel).
@@ -1975,7 +2404,7 @@ bool G800FCamera2Device::serveCaptureRequest(QueuedRequest &qr, G800FFrame* prev
                         if (js <= 0) {
                             ALOGI("%s: HW-JPEG failed (%d), falling back to libjpeg",
                                   __FUNCTION__, js);
-                            js = copyCaptureToJpeg(camBuf, buf, srcW, srcH,
+                            js = copyCaptureToJpeg(encBuf, buf, encW, encH,
                                                    90, jpegOrientation, jpegW, jpegH,
                                                    false, blobBufSize);
                         }
@@ -2087,7 +2516,7 @@ bool G800FCamera2Device::serveCaptureRequest(QueuedRequest &qr, G800FFrame* prev
                         if (js <= 0) {
                             ALOGI("%s: HW-JPEG failed (%d), falling back to libjpeg",
                                   __FUNCTION__, js);
-                            js = copyCaptureToJpeg(camBuf, buf, srcW, srcH,
+                            js = copyCaptureToJpeg(encBuf, buf, encW, encH,
                                                    90, jpegOrientation, jpegW, jpegH,
                                                    false, blobBufSize);
                         }
@@ -2193,10 +2622,53 @@ bool G800FCamera2Device::serveCaptureRequest(QueuedRequest &qr, G800FFrame* prev
             // When jpegW/jpegH differ from the reproc size, FIMC-scale the
             // input first — the encoder always encodes at input resolution,
             // so a full-res JPEG would overflow the small BLOB buffer.
+            //
+            // Digital zoom on stills: the still always captures the FULL
+            // sensor frame (a firmware-side sub-crop against the full-size
+            // leader.output violates the BDS downscale constraint → PABORT
+            // → panic, seen on 4x+flash).  The request's scaler crop
+            // region becomes the FIMC source crop here instead — max
+            // detail from the full-res frame, scaled to jpegW×jpegH in
+            // the same pass.
+            int zoomCrop[4];
+            const int *zc = NULL;
+            {
+                int app[4] = { 0, 0, 0, 0 };
+                camera_metadata_ro_entry_t ze;
+                if (qr.settings &&
+                    find_camera_metadata_ro_entry(qr.settings,
+                            ANDROID_SCALER_CROP_REGION, &ze) == OK &&
+                    ze.count >= 4) {
+                    memcpy(app, ze.data.i32, sizeof(app));
+                } else if (m_pipeEngine) {
+                    memcpy(app, m_pipeEngine->getLastAppCrop(), sizeof(app));
+                }
+                // Region space = active array = the still frame space.
+                int senW = m_pipeEngine ? m_pipeEngine->getSccWidth()  : reprocW;
+                int senH = m_pipeEngine ? m_pipeEngine->getSccHeight() : reprocH;
+                if (app[2] > 0 && app[3] > 0 && senW > 0 && senH > 0) {
+                    zoomCrop[0] = app[0] * reprocW / senW;
+                    zoomCrop[1] = app[1] * reprocH / senH;
+                    zoomCrop[2] = app[2] * reprocW / senW;
+                    zoomCrop[3] = app[3] * reprocH / senH;
+                    zc = zoomCrop;
+                }
+            }
             G800FExynosCameraBuffer *encBuf = reprocBuf;
             int encW = reprocW, encH = reprocH;
+            // DIAG: which buffer actually feeds the still encode — a
+            // wrong-sized object here explains the earlier memcpy SEGV.
+            ALOGI("%s: still src: %s fcount=%u buf=%p planes=%d size0=%zu "
+                  "vaddr0=%p fd0=%d crop=%s",
+                  __FUNCTION__, warmFrame ? "warm" : "reproc",
+                  stillFrame ? (unsigned)stillFrame->frameCount : 0, reprocBuf,
+                  reprocBuf ? reprocBuf->numPlanes() : -1,
+                  reprocBuf ? reprocBuf->planeSize(0) : 0,
+                  reprocBuf ? reprocBuf->planeVaddr(0) : NULL,
+                  reprocBuf ? reprocBuf->dmaBufFd(0) : -1,
+                  zc ? "yes" : "no");
             G800FExynosCameraBuffer *scaled = scaleForJpeg(
-                    reprocBuf, reprocW, reprocH, jpegW, jpegH, true);
+                    reprocBuf, reprocW, reprocH, jpegW, jpegH, true, zc);
             if (scaled) { encBuf = scaled; encW = jpegW; encH = jpegH; }
             int js = copyCaptureToHwJpeg(encBuf, buf, encW, encH,
                                         90, jpegOrientation, jpegW, jpegH,
@@ -2204,7 +2676,7 @@ bool G800FCamera2Device::serveCaptureRequest(QueuedRequest &qr, G800FFrame* prev
             if (js <= 0) {
                 ALOGI("%s: HW-JPEG failed (%d), falling back to libjpeg",
                       __FUNCTION__, js);
-                js = copyCaptureToJpeg(reprocBuf, buf, reprocW, reprocH,
+                js = copyCaptureToJpeg(encBuf, buf, encW, encH,
                                        90, jpegOrientation, jpegW, jpegH,
                                        true, blobBufSize);
             }
@@ -2749,19 +3221,111 @@ int G800FCamera2Device::copyCaptureToJpeg(G800FExynosCameraBuffer *camBuf,
  * ============================================================================ */
 G800FExynosCameraBuffer* G800FCamera2Device::scaleForJpeg(
         G800FExynosCameraBuffer *src, int srcW, int srcH,
-        int dstW, int dstH, bool isYuyv)
+        int dstW, int dstH, bool isYuyv, const int *crop)
 {
     if (src == NULL || dstW <= 0 || dstH <= 0)
         return NULL;
-    if (srcW == dstW && srcH == dstH)
+    bool hasCrop = (crop != NULL && crop[2] > 0 && crop[3] > 0 &&
+                    (crop[0] > 0 || crop[1] > 0 ||
+                     crop[2] < srcW || crop[3] < srcH));
+    if (srcW == dstW && srcH == dstH && !hasCrop)
         return NULL;  // no scaling needed
     if (m_stillFimcFailed)
         return NULL;
 
     int srcFdY = src->dmaBufFd(0);
     int srcFdVU = isYuyv ? -1 : src->dmaBufFd(1);
-    if (srcFdY < 0 || (!isYuyv && srcFdVU < 0))
-        return NULL;  // no dmabuf — cannot feed FIMC
+    if (srcFdY < 0 || (!isYuyv && srcFdVU < 0)) {
+        // No dmabuf source — the warm-path SCC[0] still buffers are
+        // MMAP-backed.  Bounce the frame through a dmabuf so the FIMC
+        // can still crop/scale it (one-time ~16MB memcpy per still).
+        size_t need = isYuyv ? (size_t)srcW * srcH * 2
+                             : (size_t)srcW * srcH * 3 / 2;
+        uint8_t *srcV0 = (uint8_t*)src->planeVaddr(0);
+        if (srcV0 == NULL)
+            return NULL;
+        if (m_stillScaleSrcBounce == NULL ||
+                m_stillScaleSrcBounceSize < (int)need) {
+            delete m_stillScaleSrcBounce;
+            m_stillScaleSrcBounce = new G800FExynosCameraBuffer();
+            size_t planeSizes[2] = { need, 0 };
+            int planes = isYuyv ? 1 : 2;
+            if (!isYuyv) {
+                planeSizes[0] = (size_t)srcW * srcH;
+                planeSizes[1] = (size_t)srcW * srcH / 2;
+            }
+            if (m_stillScaleSrcBounce->allocDmabuf(planes, planeSizes,
+                                                 (1 << 5), 0) != NO_ERROR) {
+                ALOGE("%s: src bounce alloc failed (%zu bytes)",
+                      __FUNCTION__, need);
+                delete m_stillScaleSrcBounce;
+                m_stillScaleSrcBounce = NULL;
+                m_stillScaleSrcBounceSize = 0;
+                return NULL;
+            }
+            m_stillScaleSrcBounceSize = (int)need;
+        }
+        uint8_t *dstV0 = (uint8_t*)m_stillScaleSrcBounce->planeVaddr(0);
+        size_t rowBytes = (size_t)srcW * (isYuyv ? 2 : 1);
+        // DIAG: dump the source-plane geometry before copying — the
+        // earlier __memcpy_a7 SEGV needs the real mapping layout to
+        // diagnose (planeStride is the whole plane length here, not a
+        // row stride; plane[1] on SCC buffers is the 32K SPARE area).
+        ALOGI("%s: bounce src: vaddr0=%p size0=%zu stride0=%zu planes=%d "
+              "fd0=%d need0=%zu | dst: vaddr0=%p size0=%zu fd0=%d",
+              __FUNCTION__, srcV0, src->planeSize(0), src->planeStride(0),
+              src->numPlanes(), src->dmaBufFd(0), rowBytes * (size_t)srcH,
+              dstV0, m_stillScaleSrcBounce->planeSize(0),
+              m_stillScaleSrcBounce->dmaBufFd(0));
+        {
+            // mincore residency probe on both mappings — ENOMEM means a
+            // page in the claimed range is unmapped (stale/short buffer)
+            // which is what the earlier SEGV hit.  Probing first lets us
+            // log the bad mapping instead of dying inside memcpy.
+            size_t sLen = src->planeSize(0);
+            size_t dLen = m_stillScaleSrcBounce->planeSize(0);
+            size_t sPages = (sLen + 4095) / 4096;
+            size_t dPages = (dLen + 4095) / 4096;
+            unsigned char *sVec = new unsigned char[sPages];
+            unsigned char *dVec = new unsigned char[dPages];
+            int sRc = sLen ? mincore(srcV0, sLen, sVec) : -1;
+            int sErr = errno;
+            int dRc = (dstV0 && dLen) ? mincore(dstV0, dLen, dVec) : -1;
+            int dErr = errno;
+            ALOGI("%s: mincore src(rc=%d err=%s) dst(rc=%d err=%s)",
+                  __FUNCTION__, sRc, sRc ? strerror(sErr) : "ok",
+                  dRc, dRc ? strerror(dErr) : "ok");
+            delete[] sVec;
+            delete[] dVec;
+            // ENOMEM = a page in the claimed range is unmapped → the
+            // memcpy below would SEGV.  EINVAL means mincore doesn't
+            // apply to this mapping type — can't tell, let it copy.
+            if ((sRc != 0 && sErr == ENOMEM) ||
+                (dRc != 0 && dErr == ENOMEM) || dstV0 == NULL) {
+                ALOGE("%s: bounce mapping has unmapped pages — abort copy",
+                      __FUNCTION__);
+                return NULL;
+            }
+        }
+        memcpy(dstV0, srcV0, rowBytes * srcH);
+        if (!isYuyv) {
+            uint8_t *srcV1 = (uint8_t*)src->planeVaddr(1);
+            if (srcV1 == NULL) {
+                return NULL;
+            }
+            uint8_t *dstV1 = (uint8_t*)m_stillScaleSrcBounce->planeVaddr(1);
+            ALOGI("%s: bounce plane1: srcV1=%p size1=%zu stride1=%zu need1=%zu dstV1=%p",
+                  __FUNCTION__, srcV1, src->planeSize(1), src->planeStride(1),
+                  (size_t)srcW * srcH / 2, dstV1);
+            memcpy(dstV1, srcV1, (size_t)srcW * srcH / 2);
+        }
+        srcFdY  = m_stillScaleSrcBounce->dmaBufFd(0);
+        srcFdVU = isYuyv ? -1 : m_stillScaleSrcBounce->dmaBufFd(1);
+        if (srcFdY < 0)
+            return NULL;
+        ALOGI("%s: bounced non-dmabuf src %dx%d (%s) for FIMC",
+              __FUNCTION__, srcW, srcH, isYuyv ? "YUYV" : "NV21M");
+    }
 
     if (m_stillScaler == NULL) {
         m_stillScaler = new G800FFimcScaler();
@@ -2799,16 +3363,21 @@ G800FExynosCameraBuffer* G800FCamera2Device::scaleForJpeg(
         m_stillScaleBufH = dstH;
     }
 
-    // Reconfigure whenever src/dst geometry or format changed.
+    // Reconfigure whenever src/dst geometry, crop or format changed.
     unsigned int srcFmt = isYuyv ? V4L2_PIX_FMT_YUYV : V4L2_PIX_FMT_NV21M;
     unsigned int dstFmt = isYuyv ? V4L2_PIX_FMT_YUYV : V4L2_PIX_FMT_NV21;
+    int reqCrop[4] = { 0, 0, srcW, srcH };
+    if (hasCrop)
+        memcpy(reqCrop, crop, sizeof(reqCrop));
     if (!m_stillScaler->isConfigured() ||
             m_stillScaleSrcW   != srcW || m_stillScaleSrcH   != srcH ||
             m_stillScaleSrcFmt != srcFmt ||
+            memcmp(m_stillScaleSrcCrop, reqCrop, sizeof(reqCrop)) != 0 ||
             m_stillScaler->getDstWidth()  != dstW ||
             m_stillScaler->getDstHeight() != dstH) {
         if (m_stillScaler->configure(srcW, srcH, srcFmt,
-                                     dstW, dstH, dstFmt) != NO_ERROR) {
+                                     dstW, dstH, dstFmt,
+                                     hasCrop ? reqCrop : NULL) != NO_ERROR) {
             ALOGE("%s: FIMC configure %dx%d→%dx%d failed",
                   __FUNCTION__, srcW, srcH, dstW, dstH);
             m_stillFimcFailed = true;
@@ -2817,6 +3386,7 @@ G800FExynosCameraBuffer* G800FCamera2Device::scaleForJpeg(
         m_stillScaleSrcW   = srcW;
         m_stillScaleSrcH   = srcH;
         m_stillScaleSrcFmt = srcFmt;
+        memcpy(m_stillScaleSrcCrop, reqCrop, sizeof(reqCrop));
     }
 
     int64_t t0 = systemTime(CLOCK_MONOTONIC);

@@ -179,6 +179,13 @@ private:
     void handleRequest(QueuedRequest &qr);
     bool servePreviewRequest(QueuedRequest &qr, G800FFrame* previewFrame);
     bool serveCaptureRequest(QueuedRequest &qr, G800FFrame* previewFrame);
+    bool serveYuvCaptureRequest(QueuedRequest &qr, G800FFrame* previewFrame);
+    bool requestNeedsFlash(const QueuedRequest &qr, bool hasCaptureBuffer) const;
+    bool isCaptureStream(const camera3_stream_t *stream) const {
+        return stream != NULL &&
+               ((m_captureStream != NULL && stream == m_captureStream) ||
+                (m_yuvCaptureStream != NULL && stream == m_yuvCaptureStream));
+    }
 
     // Build the per-frame result metadata.
     // If previewFrame is non-NULL, its per-frame 3A metadata (afState,
@@ -201,6 +208,16 @@ private:
                                      int srcW, int srcH,
                                      buffer_handle_t outBuf,
                                      int width, int height);
+
+    // Convert/scale a full-resolution SCC YUYV still frame into a
+    // YUV_420_888/NV21 output stream.  crop is {x,y,w,h} in source space
+    // and may be NULL; the source is additionally center-cropped when the
+    // destination aspect ratio differs.
+    void copyStillYuyvToStream(G800FExynosCameraBuffer *camBuf,
+                               buffer_handle_t outBuf,
+                               int srcW, int srcH,
+                               int width, int height,
+                               const int *crop = NULL);
 
     // Encode YUV frame to JPEG and write to BLOB buffer.
     // blobBufSize = actual size of the BLOB gralloc buffer (stream->width
@@ -230,13 +247,17 @@ private:
     // Scales a camera buffer to the requested JPEG dimensions via FIMC
     // M2M (node 3) so the HW encoder produces a JPEG at dstW×dstH that
     // fits the BLOB buffer — the encoder always encodes at input size.
+    // crop: optional source rect {x,y,w,h} in srcW×srcH space — the
+    //       request's scaler crop region for stills (digital zoom).
     // Returns m_stillScaleBuf on success, NULL if scaling is unneeded
-    // (srcW==dstW && srcH==dstH) or failed (caller uses unscaled src).
+    // (srcW==dstW && srcH==dstH && no crop) or failed (caller uses
+    // unscaled src).
     // isYuyv: true = YUYV single-plane, false = NV21M two-plane src.
     G800FExynosCameraBuffer* scaleForJpeg(G800FExynosCameraBuffer *src,
                                           int srcW, int srcH,
                                           int dstW, int dstH,
-                                          bool isYuyv);
+                                          bool isYuyv,
+                                          const int *crop = NULL);
 
     // --- Flash state machine ---
     // The complete flash state machine runs in G800FPipeEngine (frame-based
@@ -255,8 +276,11 @@ private:
     G800FFimcScaler*        m_analysisScaler;  // FIMC M2M node 2 (callback path)
     G800FFimcScaler*        m_stillScaler;     // FIMC M2M node 1 (still-JPEG scale; node 3 has 1920-wide input limit)
     G800FExynosCameraBuffer* m_stillScaleBuf;  // scaled YUV for HW-JPEG input
+    G800FExynosCameraBuffer* m_stillScaleSrcBounce;  // dmabuf bounce for non-dmabuf sources (warm SCC[0] stills)
+    int                    m_stillScaleSrcBounceSize;
     int                    m_stillScaleBufW, m_stillScaleBufH;
     int                    m_stillScaleSrcW, m_stillScaleSrcH;
+    int                    m_stillScaleSrcCrop[4];
     unsigned int           m_stillScaleSrcFmt;
     bool                   m_stillFimcFailed;  // FIMC still scaler failed
     bool                   m_fimcFailed;  // FIMC start failed — don't retry (NEON fallback)
@@ -272,6 +296,7 @@ private:
     camera3_stream_t*      m_analysisStream;  // secondary preview (YCbCr_420_888)
     camera3_stream_t*      m_videoStream;     // video recording (VIDEO_ENCODER or YCbCr_420_888)
     camera3_stream_t*      m_captureStream;   // JPEG BLOB
+    camera3_stream_t*      m_yuvCaptureStream; // high-resolution YUV still capture
     int                    m_lastJpegSize;
     std::atomic<bool>      m_previewStarted;
     std::atomic<bool>      m_captureThreadRunning;

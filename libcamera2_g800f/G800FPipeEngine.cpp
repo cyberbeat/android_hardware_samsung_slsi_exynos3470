@@ -26,6 +26,7 @@
 
 #include "G800FPipeEngine.h"
 #include "G800FFrameSelector.h"
+#include <cutils/properties.h>
 #include <system/camera_metadata.h>
 #include <videodev2_exynos_camera.h>
 #include <videodev2_exynos_media.h>
@@ -250,6 +251,56 @@ void G800FPipeEngine::setNodeGroup(camera2_shot_ext* shot, int index, int vid,
 }
 
 // ============================================================================
+// Scaler crop (digital zoom) resolution
+// ============================================================================
+// Resolves ANDROID_SCALER_CROP_REGION (ANDROID_SENSOR_INFO_ACTIVE_ARRAY_SIZE
+// space — rear 3264x2448, front 1920x1080) into the bayer crop written to
+// shot->node_group.leader.input.cropRegion per frame.
+//
+// The zoom mechanism on this platform runs through the per-frame
+// node_group: the FIMC-IS firmware reads the leader input crop out of
+// every frame's shot.  (The kernel-side BAYER_CROP_DZOOM path that would
+// consume shot->ctl.scaler.cropRegion is unreachable here — it hangs off
+// the 3a0/3a1 group callbacks and this SoC exposes no video-3a0/3a1
+// nodes; the live path is sensor → ISP group → SCC/SCP.)
+//
+// Node-group semantics:
+//   leader.input.crop  = bayerCrop {x, y, w, h} — centred in the full
+//                        sensor frame (3264x2448 / 1920x1080)
+//   leader.output.crop = {0, 0, min(crop, bds)} — BDS can only downscale,
+//                        so leader.output must stay <= leader.input or the
+//                        firmware asserts (checkHeightRatio → PABORT).
+//   capture[n].input   = {0, 0, leader.output}
+// The base window is the BDS_TABLE sensor window (16:9: 3264x1836 centred
+// at {0,306} on the rear, native 1920x1080 on the front).
+void G800FPipeEngine::resolveScalerCrop(int32_t appW, int32_t appH,
+                                        int32_t out[4])
+{
+    const int32_t sensorW = (m_cameraId == 0) ? 3264 : 1920;
+    const int32_t sensorH = (m_cameraId == 0) ? 2448 : 1080;
+    const int32_t baseW   = (m_cameraId == 0) ? 3264 : 1920;
+    const int32_t baseH   = (m_cameraId == 0) ? 1836 : 1080;
+    int32_t w = baseW;
+    if (appW > 0 && appW < baseW)
+        w = appW & ~3;
+    if (w < 8)
+        w = 8;
+    int32_t h = (int32_t)(((int64_t)w * baseH) / baseW) & ~1;
+    if (h < 2)
+        h = 2;
+    if (w > sensorW)
+        w = sensorW;
+    if (h > sensorH)
+        h = sensorH;
+    // Crop offsets must stay EVEN — an odd offset shifts the bayer
+    // filter phase and the demosaic produces a magenta/green cast.
+    out[0] = ((sensorW - w) / 2) & ~1;
+    out[1] = ((sensorH - h) / 2) & ~1;
+    out[2] = w;
+    out[3] = h;
+}
+
+// ============================================================================
 // G800FFlitePipe
 // ============================================================================
 G800FFlitePipe::G800FFlitePipe()
@@ -452,6 +503,10 @@ status_t G800FFlitePipe::m_getBuffer()
     // fimc-is-device-sensor.c:661 and fimc-is-groupmgr.c:1638.
     // This is the exact capture time of the frame at the sensor.
     // Used as ANDROID_SENSOR_TIMESTAMP in the HAL3 result (AV-Sync!).
+    // NOTE: kernel actually stamps at readout END; dm.sensor.exposureTime/
+    // frameDuration arrive ZERO here (firmware doesn't fill them in the
+    // sensor-node shot) — an exposure-start correction can't be done at
+    // this point without a populated exposure source.
     uint64_t timestamp = shot ? shot->shot.dm.sensor.timeStamp : 0;
 
     // Debug: log FLITE output (dm = what the sensor actually delivered)
@@ -690,15 +745,20 @@ status_t G800FIspPipe::setupPipe(int w, int h, int pixFmt,
         // DMABUF mode: ISP reads Bayer via VDMA1 from plane 0.
         // Plane 0 = FLITE buffer's Bayer dmabuf fd (passed at qbuf time),
         // Plane 1 = ISP's own ION-allocated SPARE dmabuf (shot_ext metadata).
+        // The ISP buffer's own plane 0 is never used — qBuf() substitutes
+        // the FLITE dmabuf fd — so allocate only a one-page placeholder.
+        // This avoids reserving 8 × ~12.9 MB of physically contiguous ION
+        // memory during every preview start.
         // DMABUF avoids vmap allocation in the kernel (USERPTR → vmap exhaustion
         // after ~4 frames, "vmap allocation for size 12939264 failed").
-        int alignedW = (w + 9) / 10 * 10;
-        size_t bayerSize = (size_t)(alignedW * 8 / 5) * h;
-        size_t planeSizes[2] = { bayerSize, G800FPipeEngine::SPARE_SIZE };
+        static const size_t ISP_DMABUF_PLANE0_PLACEHOLDER = 4096;
+        size_t planeSizes[2] = { ISP_DMABUF_PLANE0_PLACEHOLDER,
+                                 G800FPipeEngine::SPARE_SIZE };
         err = allocBuffersDmabuf(numBuffers, numPlanes, planeSizes);
         if (err != NO_ERROR) return err;
-        ALOGI("%s: ISP DMABUF mode — ION buffers allocated (bayer=%zu, spare=%zu)",
-              __FUNCTION__, bayerSize, (size_t)G800FPipeEngine::SPARE_SIZE);
+        ALOGI("%s: ISP DMABUF mode — ION buffers allocated (plane0 placeholder=%zu, spare=%zu)",
+              __FUNCTION__, ISP_DMABUF_PLANE0_PLACEHOLDER,
+              (size_t)G800FPipeEngine::SPARE_SIZE);
     } else if (memory == V4L2_MEMORY_USERPTR) {
         // USERPTR mode (legacy): ISP reads Bayer data via VDMA1 from plane 0.
         // Plane 0 = FLITE buffer's Bayer plane (passed at qbuf time),
@@ -1639,6 +1699,13 @@ status_t G800FSccPipe::setupPipe(int w, int h, int pixFmt,
     err = allocBuffersMmap(numBuffers, numPlanes);
     if (err != NO_ERROR) return err;
 
+    /* Capture-queue capacity must stay below the buffer count: each queued
+     * frame pins one V4L2 buffer and eviction only engages on a full queue.
+     * capacity == numBuffers-1 guarantees the driver always keeps at least
+     * one free buffer and the pipe cannot stall, regardless of the
+     * runtime-configured buffer count. */
+    m_captureQ.setCapacity(numBuffers > 2 ? numBuffers - 1 : 1);
+
     m_numPlanes = numPlanes;
     ALOGI("%s: SCC configured %dx%d fmt=0x%x planes=%d bufs=%d",
           __FUNCTION__, w, h, pixFmt, numPlanes, numBuffers);
@@ -1693,7 +1760,10 @@ void G800FSccPipe::releaseCaptureFrame(G800FFrame* frame)
         vbuf.memory = V4L2_MEMORY_MMAP;
         vbuf.length = m_numPlanes;
         vbuf.m.planes = planes;
-        m_node.qBuf(&vbuf);
+        status_t rqerr = m_node.qBuf(&vbuf);
+        if (rqerr != NO_ERROR)
+            ALOGE("%s: SCC requeue idx=%d FAILED err=%d — buffer lost",
+                  __FUNCTION__, idx, (int)rqerr);
         Mutex::Autolock l(m_inUseLock);
         m_sccInUse[idx] = false;
     }
@@ -1732,12 +1802,18 @@ status_t G800FSccPipe::m_getBuffer()
     // flash redirect target.
     frame->frameCount = frame->meta ? ((camera2_stream*)frame->meta)->fcount : 0;
 
-    /* Bounded ring: each held frame pins one of the few SCC V4L2 buffers.
-     * Keep only the most recent frames — the still target (firingStable+1)
-     * is produced at the END of the lit window, so evicting the oldest keeps
-     * the relevant frames while always leaving one buffer free for the pipe
-     * to keep streaming.  On overflow, requeue the evicted frame's buffer. */
-    while (m_captureQ.push_back(frame) != NO_ERROR) {
+    /* Bounded hold list (HAL1 m_manageNormalFrameHoldList semantics):
+     * each held frame pins one SCC V4L2 buffer; when full, the OLDEST frame
+     * is completed and its buffer requeued.  Capacity is numBuffers-1 (see
+     * setupPipe) so the driver always keeps a free buffer and SCC[0] keeps
+     * producing through the whole armed flash window — the newest frames,
+     * including the firingStable+1 target, are the ones retained.
+     *
+     * IMPORTANT: G800FFrameQueue::push_back() NEVER fails — when full it
+     * silently drops the oldest frame WITHOUT recycling its buffer (the
+     * buffer stays pinned forever).  The capacity check must therefore
+     * happen HERE, before pushing. */
+    while (m_captureQ.size() >= m_captureQ.getCapacity()) {
         G800FFrame* old = NULL;
         if (m_captureQ.try_pop_front(&old) != NO_ERROR || !old) {
             /* queue wedged — drop this frame's buffer back to the pool */
@@ -1746,6 +1822,7 @@ status_t G800FSccPipe::m_getBuffer()
         }
         releaseCaptureFrame(old);
     }
+    m_captureQ.push_back(frame);
     return NO_ERROR;
 }
 
@@ -1789,11 +1866,23 @@ G800FPipeEngine::G800FPipeEngine(int cameraId)
       m_afTriggerArmed(false),
       m_reprocThreadRunning(false)
 {
+    // Runtime buffer counts: compile-time defaults until startPreview()
+    // re-reads the persist.camera.g800f.* properties.
+    m_numFliteBuffers     = NUM_FLITE_BUFFERS;
+    m_numIspBuffers       = NUM_ISP_BUFFERS;
+    m_numScpBuffers       = NUM_SCP_BUFFERS;
+    m_numSccBuffers       = NUM_SCC_BUFFERS;
+    m_numSccReprocBuffers = NUM_SCC_REPROC_BUFFERS;
     memset(m_fliteShotExt, 0, sizeof(m_fliteShotExt));
     memset(m_ispShotExt, 0, sizeof(m_ispShotExt));
     m_lastReqAeFps[0] = 15; m_lastReqAeFps[1] = 30;
     memset(m_lastReqAfRegions, 0, sizeof(m_lastReqAfRegions));
     m_lastReqAfRegions[4] = 1000;
+    // Default preview crop: the aspect-correct sensor window, centered in
+    // the active array.  Without this, sessions whose requests omit
+    // ANDROID_SCALER_CROP_REGION keep the stream-on crop forever.
+    resolveScalerCrop(0, 0, m_lastReqScalerCrop);
+    memset(m_lastReqAppCrop, 0, sizeof(m_lastReqAppCrop));
     memset(m_scpStream, 0, sizeof(m_scpStream));
     memset(m_sccStream, 0, sizeof(m_sccStream));
     memset(m_reprocIspBuffers, 0, sizeof(m_reprocIspBuffers));
@@ -2029,7 +2118,7 @@ status_t G800FPipeEngine::startPreview(int previewW, int previewH)
     // ("vmap allocation for size 12939264 failed").
     status_t err = m_flitePipe->setupPipe(fliteW, fliteH,
                                           V4L2_PIX_FMT_SBGGR12,
-                                          FLITE_PLANES, NUM_FLITE_BUFFERS,
+                                          FLITE_PLANES, m_numFliteBuffers,
                                           V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
                                           V4L2_MEMORY_DMABUF);
     ALOGI("%s: FLITE setupPipe err=%d", __FUNCTION__, err);
@@ -2040,7 +2129,7 @@ status_t G800FPipeEngine::startPreview(int previewW, int previewH)
     // plane 0 (FLITE dmabuf fd), shot_ext metadata from plane 1 (ISP dmabuf).
     err = m_ispPipe->setupPipe(ispW, ispH,
                                V4L2_PIX_FMT_SBGGR12,
-                               ISP_PLANES, NUM_ISP_BUFFERS,
+                               ISP_PLANES, m_numIspBuffers,
                                V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,
                                V4L2_MEMORY_DMABUF);
     ALOGI("%s: ISP setupPipe err=%d", __FUNCTION__, err);
@@ -2052,7 +2141,7 @@ status_t G800FPipeEngine::startPreview(int previewW, int previewH)
     // output by the firmware. No more 1200x576 hardcoding.
     err = m_scpPipe->setupPipe(scpW, scpH,
                                V4L2_PIX_FMT_NV21M,
-                               SCP_PLANES, NUM_SCP_BUFFERS,
+                               SCP_PLANES, m_numScpBuffers,
                                V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
                                V4L2_MEMORY_DMABUF);
     m_scpPipe->setPreviewSize(scpW, scpH);
@@ -2064,7 +2153,7 @@ status_t G800FPipeEngine::startPreview(int previewW, int previewH)
     // (SCC m_format[0x56595559=YUYV] m_planes[2])
     err = m_sccPipe->setupPipe(sccW, sccH,
                                V4L2_PIX_FMT_YUYV,
-                               SCC_PLANES, NUM_SCC_BUFFERS,
+                               SCC_PLANES, m_numSccBuffers,
                                V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
     ALOGI("%s: SCC setupPipe err=%d", __FUNCTION__, err);
     if (err != NO_ERROR) goto fail;
@@ -2072,7 +2161,7 @@ status_t G800FPipeEngine::startPreview(int previewW, int previewH)
     // Initialize shot_ext metadata for FLITE and ISP
     // BDS size was calculated above (bdsW, bdsH).
 
-    for (int i = 0; i < NUM_FLITE_BUFFERS; i++) {
+    for (int i = 0; i < m_numFliteBuffers; i++) {
         m_fliteShotExt[i] = reinterpret_cast<camera2_shot_ext*>(
             m_flitePipe->getBuffer(i)->planeVaddr(1));
         memset(m_fliteShotExt[i], 0, sizeof(camera2_shot_ext));
@@ -2158,8 +2247,14 @@ status_t G800FPipeEngine::startPreview(int previewW, int previewH)
         }
         int leaderOutW = (bayerCropW < bdsW) ? bayerCropW : bdsW;
         int leaderOutH = (bayerCropH < bdsH) ? bayerCropH : bdsH;
+        // Center the aspect-ratio window in the active sensor array.  The
+        // stock HAL uses {0,306,3264,1836} for 16:9; starting at y=0 shifts
+        // the preview by ~180 output pixels relative to the centered still
+        // crop (visible as a missing strip at one side after rotation).
+        int bayerCropX = ((sccW - bayerCropW) / 2) & ~1;
+        int bayerCropY = ((sccH - bayerCropH) / 2) & ~1;
         setNodeGroup(m_fliteShotExt[i], -1, 30/*ISP*/, 1,
-                     0, 0, bayerCropW, bayerCropH,  /* leader.input  = bayerCrop (sensor window, e.g. 3264x1836 for 16:9) */
+                     bayerCropX, bayerCropY, bayerCropW, bayerCropH,  /* leader.input = centered sensor window */
                      0, 0, leaderOutW, leaderOutH); /* leader.output = min(bayerCrop, bds) */
         // capture[0] = SCC (picture)
         // Node-group layout:
@@ -2188,7 +2283,7 @@ status_t G800FPipeEngine::startPreview(int previewW, int previewH)
                      0, 0, leaderOutW, leaderOutH,      /* capture[1].input  = leader.output */
                      0, 0, scpW, scpH);                /* capture[1].output = SCP firmware size */
     }
-    m_flitePipe->setShotExt(m_fliteShotExt, NUM_FLITE_BUFFERS);
+    m_flitePipe->setShotExt(m_fliteShotExt, m_numFliteBuffers);
 
     // Parameter control block: same defaults as the per-buffer shots.
     // applyRequestSettings() keeps it updated with the request-derived
@@ -2210,7 +2305,7 @@ status_t G800FPipeEngine::startPreview(int previewW, int previewH)
         m_paramsCtl.aa.afMode = AA_AFMODE_OFF;
     }
 
-    for (int i = 0; i < NUM_ISP_BUFFERS; i++) {
+    for (int i = 0; i < m_numIspBuffers; i++) {
         m_ispShotExt[i] = reinterpret_cast<camera2_shot_ext*>(
             m_ispPipe->getBuffer(i)->planeVaddr(1));
         memset(m_ispShotExt[i], 0, sizeof(camera2_shot_ext));
@@ -2248,23 +2343,23 @@ status_t G800FPipeEngine::startPreview(int previewW, int previewH)
             m_ispShotExt[i]->shot.ctl.aa.afMode = AA_AFMODE_OFF;
         }
     }
-    m_ispPipe->setShotExt(m_ispShotExt, NUM_ISP_BUFFERS);
+    m_ispPipe->setShotExt(m_ispShotExt, m_numIspBuffers);
 
     // Initialize camera2_stream metadata for SCP/SCC
-    for (int i = 0; i < NUM_SCP_BUFFERS; i++) {
+    for (int i = 0; i < m_numScpBuffers; i++) {
         m_scpStream[i] = reinterpret_cast<camera2_stream*>(
             m_scpPipe->getBuffer(i)->planeVaddr(2));
         memset(m_scpStream[i], 0, sizeof(camera2_stream));
     }
-    m_scpPipe->setStreamMeta(m_scpStream, NUM_SCP_BUFFERS);
+    m_scpPipe->setStreamMeta(m_scpStream, m_numScpBuffers);
 
-    for (int i = 0; i < NUM_SCC_BUFFERS; i++) {
+    for (int i = 0; i < m_numSccBuffers; i++) {
         // SCC: YUYV = 2 planes (YUYV data + SPARE). SPARE = plane 1.
         m_sccStream[i] = reinterpret_cast<camera2_stream*>(
             m_sccPipe->getBuffer(i)->planeVaddr(1));
         memset(m_sccStream[i], 0, sizeof(camera2_stream));
     }
-    m_sccPipe->setStreamMeta(m_sccStream, NUM_SCC_BUFFERS);
+    m_sccPipe->setStreamMeta(m_sccStream, m_numSccBuffers);
 
     // Queue initial buffers:
     // preparePipes does ISP->prepare() (qbuf ISP) and SCC->prepare() (qbuf SCC).
@@ -2636,7 +2731,7 @@ status_t G800FPipeEngine::reconfigureScp(int newW, int newH)
     int scpW = newBdsW, scpH = newBdsH;
     status_t err = m_scpPipe->setupPipe(scpW, scpH,
                                         V4L2_PIX_FMT_NV21M,
-                                        SCP_PLANES, NUM_SCP_BUFFERS,
+                                        SCP_PLANES, m_numScpBuffers,
                                         V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
                                         V4L2_MEMORY_DMABUF);
     if (err != NO_ERROR) {
@@ -2660,12 +2755,12 @@ status_t G800FPipeEngine::reconfigureScp(int newW, int newH)
 
     // 5. Reset m_scpStream[] metadata pointers (point into plane 2 of the
     //    newly allocated SCP buffers)
-    for (int i = 0; i < NUM_SCP_BUFFERS; i++) {
+    for (int i = 0; i < m_numScpBuffers; i++) {
         m_scpStream[i] = reinterpret_cast<camera2_stream*>(
             m_scpPipe->getBuffer(i)->planeVaddr(2));
         memset(m_scpStream[i], 0, sizeof(camera2_stream));
     }
-    m_scpPipe->setStreamMeta(m_scpStream, NUM_SCP_BUFFERS);
+    m_scpPipe->setStreamMeta(m_scpStream, m_numScpBuffers);
 
     // 6. Update FLITE shot_ext capture[1].output.crop to new SCP size.
     //    The ISP firmware reads this crop region to configure the SCP scaler.
@@ -2741,24 +2836,19 @@ void G800FPipeEngine::releaseCaptureFrame(G800FFrame* frame)
     if (m_sccPipe) m_sccPipe->releaseCaptureFrame(frame);
 }
 
-// Pop warm-path SCC[0] frames (lit frames routed through the warm preview
-// ISP[0]) until one matches the still-target fcount — the frame the flash
-// redirect selected (firingStable+1).  Non-matching frames are released back
-// to the SCC buffer pool; if the target was never produced, the most recent
-// lit frame is used as a fallback (all lit frames share the same flash AWB).
+// Pop warm-path SCC[0] frames until the one whose fcount EXACTLY matches the
+// still target — the frame the flash redirect selected (firingStable+1, as in
+// HAL1 m_selectFlashFrame: waitFcount = startMainFlash() + 1, every frame with
+// bufferFcount != waitFcount is discarded).  No heuristic fallback: if the
+// target is not produced (or a later fcount shows up first, so it can no
+// longer arrive), return TIMED_OUT and the caller uses the cold reproc output,
+// which processes exactly the target Bayer frame.
 status_t G800FPipeEngine::getWarmCaptureFrame(G800FFrame** frame,
                                               int32_t targetFcount,
                                               int timeoutMs)
 {
     *frame = NULL;
     if (!m_sccPipe) return NO_INIT;
-    /* The still target is firingStable+1 — the exact frame the cold reproc
-     * consumed (reprocFrame->frameCount).  Match it exactly when it arrives.
-     * As a fallback keep the BRIGHTEST lit frame seen (the flash-lit frame
-     * stands out with a high luma mean); a dark/ambient frame must never be
-     * substituted — that is exactly the "photo is not the lit frame" bug. */
-    G800FFrame* best = NULL;
-    uint32_t bestY = 0;
     nsecs_t deadline = systemTime(SYSTEM_TIME_MONOTONIC)
                      + (nsecs_t)timeoutMs * 1000000LL;
     while (true) {
@@ -2768,33 +2858,20 @@ status_t G800FPipeEngine::getWarmCaptureFrame(G800FFrame** frame,
         if (m_sccPipe->getCaptureFrame(&f, (int)(remainNs / 1000000)) != NO_ERROR
                 || !f)
             break;
-        uint32_t yMean = 0;
-        if (f->buffer && f->buffer->planeVaddr(0))
-            yMean = sampledByteMean(f->buffer->planeVaddr(0),
-                                    f->buffer->planeSize(0), 2);
-        // per-frame log disabled.
-        //ALOGI("%s: warm SCC fcount=%u target=%d yMean=%u",
-        //      __FUNCTION__, (unsigned)f->frameCount, targetFcount, yMean);
-        if ((int32_t)f->frameCount == targetFcount) {
-            if (best) m_sccPipe->releaseCaptureFrame(best);
+        int32_t fc = (int32_t)f->frameCount;
+        if (fc == targetFcount) {
             *frame = f;
             return NO_ERROR;
         }
-        if (yMean > bestY) {
-            if (best) m_sccPipe->releaseCaptureFrame(best);
-            best = f;
-            bestY = yMean;
-        } else {
-            m_sccPipe->releaseCaptureFrame(f);
+        m_sccPipe->releaseCaptureFrame(f);
+        if (fc > targetFcount) {
+            ALOGW("%s: target fcount=%d passed (got %d) — warm path skipped",
+                  __FUNCTION__, targetFcount, fc);
+            return TIMED_OUT;
         }
     }
-    if (best) {
-        ALOGI("%s: target fcount=%d not seen — using brightest lit frame "
-              "fcount=%u yMean=%u", __FUNCTION__, targetFcount,
-              (unsigned)best->frameCount, bestY);
-        *frame = best;
-        return NO_ERROR;
-    }
+    ALOGW("%s: target fcount=%d not produced — warm path skipped",
+          __FUNCTION__, targetFcount);
     return TIMED_OUT;
 }
 
@@ -3043,32 +3120,45 @@ void G800FPipeEngine::writeFlashSeqMetadata(int state)
     int bcw = getSccWidth(), bch = getSccHeight();       // 3264x2448
     int bdsW = 0, bdsH = 0;
     getPreviewBdsSize(m_previewW, m_previewH, &bdsW, &bdsH);
-    int loW = wantScc ? bcw : ((bcw < bdsW) ? bcw : bdsW);
-    int loH = wantScc ? bch : ((bch < bdsH) ? bch : bdsH);
     // leader.input (bayerCrop) MUST be >= leader.output in each dimension:
     // the BDS can only downscale — firmware asserts checkHeightRatio in
     // [1.0,16.0] (ISP_BayerDownscalerProcessor.cpp:289) → PABORT → ISP dead
     // → kernel BUG in interface_timer (fimc-is-interface.c:2155) → panic.
     // Crash of 2026-11-03: leader.output went 3264x2448 while leader.input
-    // stayed at the 16:9 preview crop 3264x1836 (ratio 0.75 < 1.0).
-    // → SCC arming needs the full 4:3 bayer window; restore the preview
-    //   crop (BDS_TABLE sensor window, same lookup as startPreview) on
-    //   disarm.  Front camera: bayerCrop = native size = bcw×bch already.
-    int liW = bcw, liH = bch;
-    if (!wantScc && m_cameraId == 0) {
-        for (size_t t = 0; t < sizeof(BDS_TABLE) / sizeof(BDS_TABLE[0]); t++) {
-            if (BDS_TABLE[t].bdsW == bdsW && BDS_TABLE[t].bdsH == bdsH) {
-                liW = BDS_TABLE[t].sensorW;
-                liH = BDS_TABLE[t].sensorH;
-                break;
+    // stayed at the 16:9 preview crop 3264x1836 (ratio 0.75 < 1.0).  Same
+    // assert fired again at zoom 4x + flash when the armed still got a
+    // cropped leader.input (816x614) with the full-size leader.output.
+    // → Armed stills keep the FULL sensor window at full resolution and
+    //   the zoom crop is applied in the JPEG path instead (FIMC source
+    //   crop, see scaleForJpeg).  On disarm the active preview zoom crop
+    //   is restored (m_lastReqScalerCrop, falling back to the BDS_TABLE
+    //   sensor window).
+    int liX = 0, liY = 0, liW = bcw, liH = bch;
+    if (!wantScc) {
+        if (m_lastReqScalerCrop[2] > 0 && m_lastReqScalerCrop[3] > 0) {
+            liX = m_lastReqScalerCrop[0];
+            liY = m_lastReqScalerCrop[1];
+            liW = m_lastReqScalerCrop[2];
+            liH = m_lastReqScalerCrop[3];
+        } else if (m_cameraId == 0) {
+            for (size_t t = 0; t < sizeof(BDS_TABLE) / sizeof(BDS_TABLE[0]); t++) {
+                if (BDS_TABLE[t].bdsW == bdsW && BDS_TABLE[t].bdsH == bdsH) {
+                    liW = BDS_TABLE[t].sensorW;
+                    liH = BDS_TABLE[t].sensorH;
+                    break;
+                }
             }
         }
     }
+    int loW = wantScc ? bcw : ((liW < bdsW) ? liW : bdsW);
+    int loH = wantScc ? bch : ((liH < bdsH) ? liH : bdsH);
     for (int i = 0; i < NUM_FLITE_BUFFERS; i++) {
         camera2_shot_ext* s = m_fliteShotExt[i];
         if (!s) continue;
         camera2_node_group& ng = s->node_group;
         ng.capture[0].request = wantScc;
+        ng.leader.input.cropRegion[0]     = liX;
+        ng.leader.input.cropRegion[1]     = liY;
         ng.leader.input.cropRegion[2]     = liW;
         ng.leader.input.cropRegion[3]     = liH;
         ng.leader.output.cropRegion[2]    = loW;
@@ -3878,7 +3968,7 @@ status_t G800FPipeEngine::setupReprocessingNodes(int ispW, int ispH,
     if (err != NO_ERROR) return err;
     err = m_reprocSccNode.setFormat();
     if (err != NO_ERROR) return err;
-    err = m_reprocSccNode.reqBuffers(NUM_SCC_REPROC_BUFFERS);
+    err = m_reprocSccNode.reqBuffers(m_numSccReprocBuffers);
     if (err != NO_ERROR) return err;
 
     ALOGI("%s: ISP[1] + SCC[1] configured", __FUNCTION__);
@@ -3945,7 +4035,7 @@ status_t G800FPipeEngine::allocReprocessingBuffers(int ispW, int ispH,
     // SCC[1] buffers: YUYV packed (2 bytes/pixel) + SPARE (stream metadata)
     // SCC uses YUYV, not NV21M.  1 data plane + 1 SPARE = 2 planes.
     size_t sccPlaneSizes[2] = { (size_t)sccW * sccH * 2, G800FPipeEngine::SPARE_SIZE };
-    for (int i = 0; i < NUM_SCC_REPROC_BUFFERS; i++) {
+    for (int i = 0; i < m_numSccReprocBuffers; i++) {
         m_reprocSccBuffers[i] = new G800FExynosCameraBuffer();
         status_t err = m_reprocSccBuffers[i]->allocDmabuf(SCC_REPROC_PLANES, sccPlaneSizes,
                                                      (1 << 5), 0);
@@ -3991,7 +4081,7 @@ status_t G800FPipeEngine::startReprocessingPipeline()
     // Queue SCC[1] buffers first
     // SCC[1] uses YUYV (2 planes: YUYV data + SPARE).
     // DMABUF mode: pass dmabuf fds per plane.
-    for (int i = 0; i < NUM_SCC_REPROC_BUFFERS; i++) {
+    for (int i = 0; i < m_numSccReprocBuffers; i++) {
         G800FExynosCameraBuffer* buf = m_reprocSccBuffers[i];
         v4l2_plane planes[VIDEO_MAX_PLANES];
         memset(planes, 0, sizeof(planes));
@@ -4089,6 +4179,7 @@ int G800FPipeEngine::applyRequestSettings(const camera_metadata_t* settings)
     int32_t sensorSensitivity;
     int32_t lensFocusDistance;
     int32_t afRegions[5];
+    int32_t scalerCrop[4];
 
     if (settings == NULL) {
         afMode              = m_lastReqAfMode;
@@ -4105,6 +4196,7 @@ int G800FPipeEngine::applyRequestSettings(const camera_metadata_t* settings)
         sensorSensitivity   = m_lastReqSensorSensitivity;
         lensFocusDistance   = m_lastReqFocusDistance;
         memcpy(afRegions, m_lastReqAfRegions, sizeof(afRegions));
+        memcpy(scalerCrop, m_lastReqScalerCrop, sizeof(scalerCrop));
         goto writeCtl;
     }
 
@@ -4172,6 +4264,16 @@ int G800FPipeEngine::applyRequestSettings(const camera_metadata_t* settings)
     if (find_camera_metadata_ro_entry(settings, ANDROID_CONTROL_AF_REGIONS, &entry) == OK && entry.count >= 5) {
         for (int i = 0; i < 5; i++)
             afRegions[i] = entry.data.i32[i];
+    }
+    // Scaler crop (digital zoom): resolve the requested region into the
+    // kernel sensor crop space (see resolveScalerCrop).  Sticky like all
+    // other request fields — absent entries keep the previous value.
+    // The raw region is also cached (m_lastReqAppCrop) for the JPEG still
+    // path, which crops it out of the full-res frame via the FIMC scaler.
+    memcpy(scalerCrop, m_lastReqScalerCrop, sizeof(scalerCrop));
+    if (find_camera_metadata_ro_entry(settings, ANDROID_SCALER_CROP_REGION, &entry) == OK && entry.count >= 4) {
+        memcpy(m_lastReqAppCrop, entry.data.i32, sizeof(m_lastReqAppCrop));
+        resolveScalerCrop(entry.data.i32[2], entry.data.i32[3], scalerCrop);
     }
 
     // Mapping Camera2 → FIMC-IS enums
@@ -4304,6 +4406,7 @@ int G800FPipeEngine::applyRequestSettings(const camera_metadata_t* settings)
     m_lastReqSensorSensitivity = sensorSensitivity;
     m_lastReqFocusDistance   = lensFocusDistance;
     memcpy(m_lastReqAfRegions, afRegions, sizeof(afRegions));
+    memcpy(m_lastReqScalerCrop, scalerCrop, sizeof(scalerCrop));
 
     // Sparse: only fires on settings-bearing requests (repeating
     // requests arrive with settings==NULL and take the cached path).
@@ -4329,6 +4432,15 @@ writeCtl:
         afKick = true;
         m_afKickPending = false;
     }
+
+    // Reference BDS output for the zoom crop's leader.output:
+    // min(bayerCrop, bds) — same formula as the stream-on node-group init.
+    int zoomBdsW = 0, zoomBdsH = 0;
+    getPreviewBdsSize(m_previewW, m_previewH, &zoomBdsW, &zoomBdsH);
+    // While the flash sequence has SCC armed the warm path owns
+    // leader.input (full 4:3 window) — don't fight it.
+    bool sccArmed = (m_flashSeqState == FLASH_SEQ_CAPTURE ||
+                     m_flashSeqState == FLASH_SEQ_MAIN_WAIT);
 
     // Write into all FLITE shot_ext buffers
     // (FLITE is the leader — the firmware reads the ctl fields from the FLITE buffer)
@@ -4379,6 +4491,28 @@ writeCtl:
         shot->shot.ctl.sensor.frameDuration = sensorFrameDuration;
         shot->shot.ctl.sensor.sensitivity = sensorSensitivity;
         shot->shot.ctl.lens.focusDistance = lensFocusDistance;
+        for (int r = 0; r < 4; r++)
+            shot->shot.ctl.scaler.cropRegion[r] = scalerCrop[r];
+
+        // Digital zoom: the firmware reads the bayer crop from the
+        // per-frame node_group (see resolveScalerCrop).  Skip while the
+        // flash sequence has SCC armed — that path owns leader.input and
+        // needs the full 4:3 window for the still.
+        if (scalerCrop[2] > 0 && scalerCrop[3] > 0 && !sccArmed) {
+            camera2_node_group& ng = shot->node_group;
+            int loW = (scalerCrop[2] < zoomBdsW) ? scalerCrop[2] : zoomBdsW;
+            int loH = (scalerCrop[3] < zoomBdsH) ? scalerCrop[3] : zoomBdsH;
+            ng.leader.input.cropRegion[0]     = scalerCrop[0];
+            ng.leader.input.cropRegion[1]     = scalerCrop[1];
+            ng.leader.input.cropRegion[2]     = scalerCrop[2];
+            ng.leader.input.cropRegion[3]     = scalerCrop[3];
+            ng.leader.output.cropRegion[2]    = loW;
+            ng.leader.output.cropRegion[3]    = loH;
+            ng.capture[0].input.cropRegion[2] = loW;
+            ng.capture[0].input.cropRegion[3] = loH;
+            ng.capture[1].input.cropRegion[2] = loW;
+            ng.capture[1].input.cropRegion[3] = loH;
+        }
     }
 
     // Mirror the AF control tuple into the ISP shot buffers too —
@@ -4392,6 +4526,8 @@ writeCtl:
             (afTrigger == ANDROID_CONTROL_AF_TRIGGER_START || afKick) ? 1 : 0;
         for (int r = 0; r < 5; r++)
             shot->shot.ctl.aa.afRegions[r] = afRegions[r];
+        for (int r = 0; r < 4; r++)
+            shot->shot.ctl.scaler.cropRegion[r] = scalerCrop[r];
     }
 
     // Mirror into the parameter control block (m_paramsCtl).
@@ -4424,6 +4560,8 @@ writeCtl:
     m_paramsCtl.sensor.frameDuration = sensorFrameDuration;
     m_paramsCtl.sensor.sensitivity = sensorSensitivity;
     m_paramsCtl.lens.focusDistance = lensFocusDistance;
+    for (int r = 0; r < 4; r++)
+        m_paramsCtl.scaler.cropRegion[r] = scalerCrop[r];
 
     // Exposure compensation is controlled exclusively via shot_ext metadata
     // (see above, aeExpCompensation = ev + 5).  The old V4L2_CID_IS_CAMERA_EXPOSURE
@@ -4749,23 +4887,29 @@ bool G800FPipeEngine::reprocThreadLoop()
         // Reprocessing crop uses bayerCropSize.
         int reprocSccW = (m_cameraId == 0) ? SCC_W : SCC_FRONT_W;
         int reprocSccH = (m_cameraId == 0) ? SCC_H : SCC_FRONT_H;
+        // Bayer input crop = FULL sensor window — the still comes out at
+        // full resolution and the zoom crop is applied in the JPEG path
+        // (FIMC source crop).  A sub-crop here would shrink the still
+        // source and leave capture[0].output > leader.output → the same
+        // upscale assert that panicked on 4x+flash.
+        int rcX = 0, rcY = 0, rcW = reprocSccW, rcH = reprocSccH;
         ispShot->node_group.leader.request = 1;
         ispShot->node_group.leader.vid = 30; // ISP
-        ispShot->node_group.leader.input.cropRegion[0] = 0;
-        ispShot->node_group.leader.input.cropRegion[1] = 0;
-        ispShot->node_group.leader.input.cropRegion[2] = reprocSccW;
-        ispShot->node_group.leader.input.cropRegion[3] = reprocSccH;
+        ispShot->node_group.leader.input.cropRegion[0] = rcX;
+        ispShot->node_group.leader.input.cropRegion[1] = rcY;
+        ispShot->node_group.leader.input.cropRegion[2] = rcW;
+        ispShot->node_group.leader.input.cropRegion[3] = rcH;
         ispShot->node_group.leader.output.cropRegion[0] = 0;
         ispShot->node_group.leader.output.cropRegion[1] = 0;
-        ispShot->node_group.leader.output.cropRegion[2] = reprocSccW;
-        ispShot->node_group.leader.output.cropRegion[3] = reprocSccH;
+        ispShot->node_group.leader.output.cropRegion[2] = rcW;
+        ispShot->node_group.leader.output.cropRegion[3] = rcH;
         // capture[0] = SCC (full-res YUV)
         ispShot->node_group.capture[0].request = 1;
         ispShot->node_group.capture[0].vid = 34; // SCC
         ispShot->node_group.capture[0].input.cropRegion[0] = 0;
         ispShot->node_group.capture[0].input.cropRegion[1] = 0;
-        ispShot->node_group.capture[0].input.cropRegion[2] = reprocSccW;
-        ispShot->node_group.capture[0].input.cropRegion[3] = reprocSccH;
+        ispShot->node_group.capture[0].input.cropRegion[2] = rcW;
+        ispShot->node_group.capture[0].input.cropRegion[3] = rcH;
         ispShot->node_group.capture[0].output.cropRegion[0] = 0;
         ispShot->node_group.capture[0].output.cropRegion[1] = 0;
         ispShot->node_group.capture[0].output.cropRegion[2] = reprocSccW;
@@ -4920,7 +5064,7 @@ bool G800FPipeEngine::reprocThreadLoop()
             break;
         }
         sccIdx = sccDq.index;
-        if (sccIdx < 0 || sccIdx >= NUM_SCC_REPROC_BUFFERS) {
+        if (sccIdx < 0 || sccIdx >= m_numSccReprocBuffers) {
             ALOGE("%s: SCC[1] dqBuf index out of range: %d (iter=%d)",
                   __FUNCTION__, sccIdx, iter);
             break;

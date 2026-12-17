@@ -574,6 +574,8 @@ public:
     int getFliteHeight() const { return (m_cameraId == 0) ? FLITE_H : FLITE_FRONT_H; }
     int getSccWidth() const { return (m_cameraId == 0) ? SCC_W : SCC_FRONT_W; }
     int getSccHeight() const { return (m_cameraId == 0) ? SCC_H : SCC_FRONT_H; }
+    // Last request crop region in active-array space (for JPEG stills).
+    const int* getLastAppCrop() const { return m_lastReqAppCrop; }
 
     // --- Settings application ---
     // Apply Camera2 request settings to the next FLITE shot_ext.
@@ -661,16 +663,23 @@ public:
 
     // Buffer counts:
     //   FLITE: m_buffers[8], ISP: m_buffers[8], SCC: m_buffers[5], SCP: m_buffers[9]
-    static const int NUM_FLITE_BUFFERS = 8;
+    /* Fixed buffer counts — device-tested values (reduced from the original
+     * generous 8/8/9/5: the ISP is 1-in-flight so deep FLITE queueing is
+     * unnecessary, SCP frames are copied to gralloc immediately, and SCC[0]
+     * only produces frames during the flash window where the brightness-
+     * aware eviction in m_getBuffer recycles buffers correctly).  Each
+     * buffer is large (FLITE ~13MB, SCC ~16MB) and ION allocation under
+     * memory pressure costs 60-250ms apiece at pipeline start. */
+    static const int NUM_FLITE_BUFFERS = 5;
     static const int NUM_ISP_BUFFERS   = 8;
-    static const int NUM_SCP_BUFFERS   = 9;
-    static const int NUM_SCC_BUFFERS   = 5;
+    static const int NUM_SCP_BUFFERS   = 5;
+    static const int NUM_SCC_BUFFERS   = 3;
     // Reproc buffers are indexed by fliteIdx (see reprocThreadLoop):
     // the ISP[1] qbuf passes the FLITE buffer's own dmaBufFd for plane 0,
     // so the kernel's stable-DMA-address-per-index check requires one
     // reproc buffer index per FLITE buffer index.
     static const int NUM_REPROC_BUFFERS     = 8;  // ISP[1] input, per-fliteIdx
-    static const int NUM_SCC_REPROC_BUFFERS = 5;  // SCC[1] capture output
+    static const int NUM_SCC_REPROC_BUFFERS = 3;  // SCC[1] capture output
 
     // Plane counts — per kernel fimc-is-video.c:
     //   V4L2_MEMORY_DMABUF (m_memory=4) uses 4 planes for SCP, where the
@@ -708,6 +717,23 @@ private:
 
     // Pipeline geometry (FLITE/ISP/SCC always full-res, SCP = preview)
     int m_previewW, m_previewH;  // SCP V4L2 buffer size (= BDS size)
+
+    // Runtime-tunable buffer counts (persist.camera.g800f.* system
+    // properties, re-read at every startPreview).  Defaults are the
+    // compile-time values above, so behaviour is unchanged unless the
+    // properties are set.  The allocation-time loops use these members;
+    // all other loops iterate the compile-time-sized metadata arrays with
+    // NULL checks, so they are safe for any runtime count <= default.
+    // Rationale: on a memory-pressured device each ION allocation of the
+    // big buffers costs 60-250 ms (direct reclaim/compaction), and the
+    // default counts reserve far more than the pipeline can have in flight
+    // (ISP in-flight limit is 1; SCC[0] produces frames only during flash
+    // capture windows; reproc SCC[1] handles 1-2 frames per photo).
+    int m_numFliteBuffers;     // prop flite_bufs,      def 8, clamp [3,8]
+    int m_numIspBuffers;       // prop isp_bufs,        def 8, clamp [2,8]
+    int m_numScpBuffers;       // prop scp_bufs,        def 9, clamp [3,9]
+    int m_numSccBuffers;       // prop scc_bufs,        def 5, clamp [2,5]
+    int m_numSccReprocBuffers; // prop scc_reproc_bufs, def 5, clamp [2,5]
 
     // Pipes — held as sp<> because G800FPipe extends Thread (RefBase).
     // Android's Thread::_threadLoop() releases its strong reference after each
@@ -796,6 +822,17 @@ private:
     int                m_lastReqSensorSensitivity;
     int                m_lastReqFocusDistance;
     int                m_lastReqAfRegions[5];
+    // Last resolved bayer crop {x,y,w,h} in sensor coords — replayed on
+    // NULL-settings requests like the rest of the cache.
+    int                m_lastReqScalerCrop[4];
+    // Last raw ANDROID_SCALER_CROP_REGION {x,y,w,h} in active-array
+    // space — consumed by the JPEG still path (FIMC source crop on the
+    // full-res frame), not by the firmware node groups.
+    int                m_lastReqAppCrop[4];
+    // Resolves ANDROID_SCALER_CROP_REGION (active-array space) into the
+    // bayer crop written to node_group.leader.input.cropRegion per frame.
+    void               resolveScalerCrop(int32_t appW, int32_t appH,
+                                         int32_t out[4]);
     // AF kick pending: set at every startPreview — afTrigger=1 must pulse
     // whenever the AF mode is applied, including at session start.
     // Without a session-start pulse the firmware's CAF engine never scans

@@ -1,0 +1,11 @@
+//
+// shared headers des exynos3470-trees (gralloc-abi, formats, ...)
+// als soong header-library, damit bp-module sie einbinden koennen
+// (make-module nutzen weiterhin LOCAL_C_INCLUDES).
+//
+
+cc_library_headers {
+    name: "libexynos3470_headers",
+    vendor_available: true,
+    export_include_dirs: ["."],
+}

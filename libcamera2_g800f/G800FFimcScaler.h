@@ -69,8 +69,13 @@ public:
     // Must be called before processFrame().
     // srcFmt: V4L2_PIX_FMT_NV21M (2-plane) or V4L2_PIX_FMT_NV21 (1-plane)
     // dstFmt: V4L2_PIX_FMT_NV21 (1-plane, for gralloc)
+    // crop: optional explicit source rect {x, y, w, h} in srcW×srcH
+    //       space — replaces the automatic aspect-ratio centre crop
+    //       (used for stills' digital zoom: crop the request region out
+    //       of the full-res frame and scale to the JPEG size in one pass).
     status_t configure(int srcW, int srcH, unsigned int srcFmt,
-                       int dstW, int dstH, unsigned int dstFmt);
+                       int dstW, int dstH, unsigned int dstFmt,
+                       const int *crop = NULL);
 
     // Scales a frame synchronously (blocks until FIMC is done).
     // srcFdY/srcFdVU = DMABUF fds of the source Y/VU planes (from SCP V4L2).
@@ -105,6 +110,9 @@ private:
     // Destination config
     int           m_dstW, m_dstH;
     unsigned int  m_dstFmt;
+
+    // Active source crop (what the last configure() applied).
+    int           m_cropX, m_cropY, m_cropW, m_cropH;
 
     G800FFimcScaler(const G800FFimcScaler&);
     G800FFimcScaler& operator=(const G800FFimcScaler&);
