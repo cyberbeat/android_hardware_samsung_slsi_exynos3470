@@ -219,6 +219,14 @@ public:
      * → measures the real signal time of the kernel fence */
     int      dbgRetireFd = -1;
     int64_t  dbgRetireCommitNs = 0;
+
+    /* display color transform (night light / daltonizer), set by SF
+     * via setColorTransform. we cannot apply the matrix in hardware,
+     * and SF only applies it to the client target when the frame
+     * contains NO device-composed layer at all — so while active,
+     * validate must force everything (except formats the GPU cannot
+     * read) to client composition. */
+    bool     colorTransformActive = false;
 };
 
 struct Device {

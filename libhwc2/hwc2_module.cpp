@@ -826,6 +826,16 @@ static void validateComposition(Display* d)
             L.mustDevice = ok && ph &&
                     ph->format == HAL_PIXEL_FORMAT_EXYNOS_YCbCr_420_SP_M_TILED;
         }
+        /* night light / daltonizer: SF applies the display color
+         * matrix only when the frame has no device composition at
+         * all — force everything client. exception: formats the GPU
+         * cannot read (mfc-tiled video) stay on device, the matrix
+         * simply does not reach them (same as on stock). */
+        if (d->colorTransformActive && !L.mustDevice) {
+            ok = false;
+            L.needsFimc = false;
+            L.scanoutBuffer = nullptr;
+        }
         L.offeredType = ok ? HWC2_COMPOSITION_DEVICE : HWC2_COMPOSITION_CLIENT;
         L.assignedWindow = -1;
     }
@@ -1312,10 +1322,28 @@ static int32_t hwc2_setColorMode(hwc2_device_t* dev, hwc2_display_t id, int32_t)
     return HWC2_ERROR_NONE;
 }
 
-static int32_t hwc2_setColorTransform(hwc2_device_t*, hwc2_display_t,
-        const float*, int32_t)
+static int32_t hwc2_setColorTransform(hwc2_device_t* dev, hwc2_display_t id,
+        const float* matrix, int32_t hint)
 {
-    return HWC2_ERROR_UNSUPPORTED;
+    Display* d = getDisplay(DEV(dev), id);
+    if (!d) return HWC2_ERROR_BAD_DISPLAY;
+    /* the decon has no programmable color matrix — we cannot apply
+     * the transform in hardware. accepting the call and flagging the
+     * state makes validate force full client composition while the
+     * transform is active, so SF applies the matrix itself (it only
+     * does so when no device-composed layer exists in the frame).
+     * returning UNSUPPORTED here produced exactly the night-light
+     * bug: the matrix landed only in frames that happened to be
+     * fully client-composed anyway -> "mostly off, flickers". */
+    bool identity = (hint == HAL_COLOR_TRANSFORM_IDENTITY) || (matrix == nullptr);
+    if (!identity) {
+        static const float kIdent[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+        identity = !memcmp(matrix, kIdent, sizeof(kIdent));
+    }
+    if (d->colorTransformActive != !identity)
+        ALOGD("colortransform: %s", identity ? "off (identity)" : "active");
+    d->colorTransformActive = !identity;
+    return HWC2_ERROR_NONE;
 }
 
 static int32_t hwc2_setCursorPosition(hwc2_device_t*, hwc2_display_t,
